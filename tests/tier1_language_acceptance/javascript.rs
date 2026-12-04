@@ -129,8 +129,11 @@ fn assert_private_class_identity(
     );
 }
 
+// Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: named barrel alias and same-named sibling exclusion.
 #[test]
-fn named_reexport_alias_resolves_through_a_barrel_without_sibling_capture() {
+fn m5_named_reexport_alias_resolves_through_a_barrel_without_sibling_capture() {
     let source = "import { selected as invoke } from './index.js'; export function run() { return invoke(); }";
     let built = graph_with_facts(&[
         ("js/left.js", "export function finish() { return 1; }"),
@@ -170,8 +173,10 @@ fn named_reexport_alias_resolves_through_a_barrel_without_sibling_capture() {
     );
 }
 
+// Contract: [B7](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b7)
+// source-to-final-graph: catch-local shadowing and restored outer call.
 #[test]
-fn catch_parameter_shadows_a_global_only_within_the_catch_scope() {
+fn b7_catch_parameter_shadows_a_global_only_within_the_catch_scope() {
     let file = "js/catch.js";
     let source = r#"
 function helper() { return 1; }
@@ -231,8 +236,11 @@ function restored(value) {
     );
 }
 
+// Contract: [B3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b3)
+// Contract: [B2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b2)
+// source-to-final-graph: var/let visibility across a nested block.
 #[test]
-fn var_binding_is_function_scoped_while_let_binding_is_block_scoped() {
+fn b3_var_binding_is_function_scoped_while_let_binding_is_block_scoped() {
     let (nodes, edges) = graph(&[(
         "js/bindings.js",
         r#"
@@ -263,8 +271,11 @@ function uses_let(callback) {
     );
 }
 
+// Contract: [O3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o3)
+// Contract: [G1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g1)
+// source-to-final-graph: class-private call targets and identity under rename/layout/body edits.
 #[test]
-fn private_methods_are_owned_by_the_declaring_class_and_are_real_call_targets() {
+fn o3_private_methods_are_owned_by_the_declaring_class_and_are_real_call_targets() {
     let left_source =
         "export class Left { #finish() { return 1; } run() { return this.#finish(); } }";
     let right_source =
@@ -316,8 +327,10 @@ fn private_methods_are_owned_by_the_declaring_class_and_are_real_call_targets() 
     );
 }
 
+// Contract: [B8](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b8)
+// source-to-final-graph: self-recursion selects the expression rather than a global decoy.
 #[test]
-fn named_function_expression_recursion_uses_its_private_name_binding() {
+fn b8_named_function_expression_recursion_uses_its_private_name_binding() {
     let source = r#"
 function inner() { return 7; }
 const outer = function inner(count) { return count ? inner(count - 1) : 0; };
@@ -347,8 +360,11 @@ function run() { return outer(2); }
     );
 }
 
+// Contract: [C12](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c12)
+// Contract: [L6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#l6)
+// source-to-final-graph: tag/substitution targets; no calls from inert text, regex or comments.
 #[test]
-fn tagged_templates_call_the_tag_and_substitutions_but_not_text_or_regex() {
+fn c12_tagged_templates_call_the_tag_and_substitutions_but_not_text_or_regex() {
     let (nodes, edges) = graph(&[(
         "js/templates.js",
         r#"
@@ -375,8 +391,12 @@ function run() {
     );
 }
 
+// Contract: [O3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o3)
+// Contract: [O1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o1)
+// Contract: [G1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g1)
+// source-to-final-graph: private/public collision targets and private owner identity.
 #[test]
-fn same_file_private_methods_keep_their_class_owner_and_public_name_separate() {
+fn o3_same_file_private_methods_keep_their_class_owner_and_public_name_separate() {
     let file = "js/private_collisions.js";
     let source = r#"
 class Left {
@@ -422,8 +442,12 @@ class Right {
     );
 }
 
+// Contract: [B8](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b8)
+// Contract: [G4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g4)
+// source-to-final-graph: nested self name stays private; enclosing call selects global
+// declaration.
 #[test]
-fn nested_named_function_expression_self_name_does_not_leak_to_its_enclosing_body() {
+fn b8_nested_named_function_expression_self_name_does_not_leak_to_its_enclosing_body() {
     let file = "js/nested_private_name.js";
     let source = r#"
 function inner() { return 7; }
@@ -541,8 +565,11 @@ fn missing_import_fixture() -> (AcceptanceGraph, &'static str) {
     )
 }
 
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// Contract: [G3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g3)
+// source-to-final-graph: unavailable import preserves binding Uses and excludes source decoys.
 #[test]
-fn missing_import_alias_usage_links_its_source_binding_without_decoy_capture() {
+fn m1_missing_import_alias_usage_links_its_source_binding_without_decoy_capture() {
     let (built, source) = missing_import_fixture();
     let file = "missing_consumer.js";
     let binding = import_binding(&built.nodes, file, source, r#"convert as selected"#);
@@ -574,8 +601,11 @@ fn missing_import_alias_usage_links_its_source_binding_without_decoy_capture() {
     import_usage_at(&built, file, source, "selected()", caller, binding);
 }
 
+// Contract: [G9](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g9)
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: snapshot-backed import search by local and original names.
 #[test]
-fn missing_import_binding_is_searchable_by_alias_and_qualified_original() {
+fn g9_missing_import_binding_is_searchable_by_alias_and_qualified_original() {
     let (built, source) = missing_import_fixture();
     let binding = import_binding(
         &built.nodes,
@@ -592,8 +622,11 @@ fn missing_import_binding_is_searchable_by_alias_and_qualified_original() {
     );
 }
 
+// Contract: [B6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: parameter blocks import Uses at its site, restored outside that function.
 #[test]
-fn parameter_shadowing_blocks_import_usage_only_in_its_function() {
+fn b6_parameter_shadowing_blocks_import_usage_only_in_its_function() {
     let file = "alias_shadow.js";
     let source = r#"import { convert as selected } from 'vendor'; function shadowed(selected) { return selected(1); } function restored() { return selected(2); }"#;
     let built = graph_with_facts(&[(file, source)]);
@@ -621,8 +654,12 @@ fn parameter_shadowing_blocks_import_usage_only_in_its_function() {
     );
 }
 
+// Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: two barrel hops retain the actual declaration and local import
+// provenance.
 #[test]
-fn original_declaration_survives_two_reexport_aliases_and_a_local_alias() {
+fn m5_original_declaration_survives_two_reexport_aliases_and_a_local_alias() {
     let file = "chain/client.js";
     let source =
         "import { routed as invoke } from './index.js'; function run() { return invoke(); }";
@@ -717,16 +754,21 @@ fn unresolved_barrel_must_not_capture_decoys(files: &[(&str, &str)]) {
     import_usage_at(&built, file, source, "invoke()", caller, binding);
 }
 
+// Contract: [M8](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m8)
+// Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+// source-to-final-graph: missing barrel endpoint remains unresolved without decoy capture.
 #[test]
-fn missing_reexport_destination_keeps_import_usage_without_sibling_capture() {
+fn m8_missing_reexport_destination_keeps_import_usage_without_sibling_capture() {
     unresolved_barrel_must_not_capture_decoys(&[(
         "barrel/index.js",
         "export { convert as selected } from './absent.js';",
     )]);
 }
 
+// Contract: [M8](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m8)
+// source-to-final-graph: unresolved cycle terminates; no claim the incomplete modules execute.
 #[test]
-fn cyclic_reexports_without_a_terminal_declaration_do_not_capture_siblings() {
+fn m8_cyclic_reexports_without_a_terminal_declaration_do_not_capture_siblings() {
     // Intentionally unresolved at module linking: this cycle provides no actual
     // declaration. Syntax acceptance does not claim the modules can execute.
     unresolved_barrel_must_not_capture_decoys(&[
@@ -780,8 +822,10 @@ mod receiver_binding_contract {
         assert_eq!(call_facts_at(built, file, start).len(), 1);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: unknown member receiver excludes same-file free function.
     #[test]
-    fn unknown_receiver_does_not_call_same_file_free_function() {
+    fn c3_unknown_receiver_does_not_call_same_file_free_function() {
         let file = "receiver/same_file.js";
         let source = "function convert() { return 1; } function run(receiver) { return receiver.convert(); }";
         let built = graph_with_facts(&[(file, source)]);
@@ -792,8 +836,10 @@ mod receiver_binding_contract {
         exact_calls(&built.nodes, &built.edges, caller, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: unknown member receiver excludes cross-file free function.
     #[test]
-    fn unknown_receiver_does_not_call_cross_file_free_function() {
+    fn c3_unknown_receiver_does_not_call_cross_file_free_function() {
         let file = "receiver/cross_file.js";
         let source = "export function run(receiver) { return receiver.convert(); }";
         let built = graph_with_facts(&[
@@ -810,8 +856,10 @@ mod receiver_binding_contract {
         exact_calls(&built.nodes, &built.edges, caller, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: unknown member receiver excludes foreign-language free function.
     #[test]
-    fn unknown_receiver_does_not_call_foreign_language_function() {
+    fn c3_unknown_receiver_does_not_call_foreign_language_function() {
         let file = "receiver/foreign.js";
         let source = "export function run(receiver) { return receiver.convert(); }";
         let built = graph_with_facts(&[
@@ -825,8 +873,11 @@ mod receiver_binding_contract {
         exact_calls(&built.nodes, &built.edges, caller, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // Contract: [O1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o1)
+    // source-to-final-graph: unknown receiver excludes an unrelated class method.
     #[test]
-    fn unknown_receiver_does_not_call_unrelated_class_method() {
+    fn c3_unknown_receiver_does_not_call_unrelated_class_method() {
         let file = "receiver/unrelated_class.js";
         let source = "class Unrelated { convert() { return 1; } } function run(receiver) { return receiver.convert(); }";
         let built = graph_with_facts(&[(file, source)]);
@@ -837,8 +888,10 @@ mod receiver_binding_contract {
         exact_calls(&built.nodes, &built.edges, caller, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: proven constructed receiver selects its own method.
     #[test]
-    fn concrete_class_receiver_keeps_only_its_method_with_free_function_decoy() {
+    fn c3_concrete_class_receiver_keeps_only_its_method_with_free_function_decoy() {
         let file = "receiver/concrete.js";
         let source = "class Concrete { convert() { return 1; } } function convert() { return 2; } function run() { const receiver = new Concrete(); return receiver.convert(); }";
         let built = graph_with_facts(&[(file, source)]);
@@ -855,8 +908,11 @@ mod receiver_binding_contract {
         exact_calls(&built.nodes, &built.edges, caller, &[target]);
     }
 
+    // Contract: [M7](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m7)
+    // Contract: [C1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c1)
+    // source-to-final-graph: exact per-site free and namespace-import calls.
     #[test]
-    fn genuine_free_and_namespace_import_calls_keep_exact_targets() {
+    fn m7_genuine_free_and_namespace_import_calls_keep_exact_targets() {
         let file = "receiver/qualified.js";
         let source = "import * as operations from './operations.js'; function convert() { return 2; } function helper() { return 3; } export function run() { return helper() + operations.convert(); }";
         let built = graph_with_facts(&[

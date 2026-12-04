@@ -4,8 +4,12 @@ use rgctl_lang_typescript::TypeScriptPlugin;
 use rgctl_plugin_api::{LanguagePlugin, RelationType, SymbolType};
 use std::path::Path;
 
+// Contract: [TS15](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts15)
+// Contract: [TS20](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts20)
+// plugin extraction: exact callable inventory, abstract owner and namespace declarations; no
+// runtime initialization claim.
 #[test]
-fn abstract_class_fields_methods_and_namespace() {
+fn ts15_abstract_class_fields_methods_and_namespace() {
     let source = br#"
 abstract class Base {
   abstract run(): void;
@@ -67,10 +71,29 @@ const g = function* () {
             .map(|s| &s.name)
             .collect::<Vec<_>>()
     );
+    assert_eq!(
+        out.symbols
+            .iter()
+            .filter(|s| s.symbol_type == SymbolType::Function)
+            .map(|s| s.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["g", "gen", "helper", "run"].into_iter().collect(),
+        "exact callable declarations in the depth fixture"
+    );
+    assert!(
+        !out.relations
+            .iter()
+            .any(|r| r.relation_type == RelationType::Calls),
+        "declarations/yields/annotations alone do not create source calls"
+    );
 }
 
+// Contract: [M5](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+// Contract: [O7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+// plugin extraction: native reexport reference and construction target, not final reexport
+// resolution.
 #[test]
-fn export_specifier_and_instantiates() {
+fn m5_export_specifier_and_instantiates() {
     let source = br#"
 export { foo as bar } from './mod';
 

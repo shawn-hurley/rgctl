@@ -383,8 +383,11 @@ fn sparse_shell_formals_keep_their_actual_argument_positions() {
     );
 }
 
+// Contract: [B6](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+// native analysis with supplied targets/seeds: JS/TS pattern diagnostics preserve the next actual
+// formal index.
 #[test]
-fn unsupported_parameter_patterns_do_not_renumber_later_formals() {
+fn b6_unsupported_parameter_patterns_do_not_renumber_later_formals() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for (language, extension) in [("javascript", "js"), ("typescript", "ts")] {
         let source = std::fs::read_to_string(root.join(format!(
@@ -407,8 +410,11 @@ fn unsupported_parameter_patterns_do_not_renumber_later_formals() {
     }
 }
 
+// Contract: [F12](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f12)
+// native analysis with supplied targets/seeds: JS/TS native field/element storage origin flow with
+// supplied seeds.
 #[test]
-fn storage_origins_cross_native_fields_and_elements_for_tier1() {
+fn f12_storage_origins_cross_native_fields_and_elements_for_tier1() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cases: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/native_operand_cases.json"
@@ -497,8 +503,12 @@ fn storage_origins_cross_native_fields_and_elements_for_tier1() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+// Contract: [C13](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c13)
+// Contract: [F11](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f11)
+// native analysis with supplied targets/seeds: JS/TS rest containers/elements remain distinct
+// given invocation bindings.
 #[test]
-fn native_variadic_formals_keep_containers_distinct_from_actual_elements() {
+fn c13_native_variadic_formals_keep_containers_distinct_from_actual_elements() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cases: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/native_operand_cases.json"
@@ -622,8 +632,13 @@ fn native_variadic_formals_keep_containers_distinct_from_actual_elements() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+// Contract: [C2](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c2)
+// Contract: [C7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c7)
+// Contract: [C9](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c9)
+// native analysis with supplied targets/seeds: JS/TS callable-field/apply/bind value flow with
+// supplied CallableCandidate; not graph target discovery.
 #[test]
-fn callable_values_activate_native_invocations_across_tier1() {
+fn c2_callable_values_activate_native_invocations_across_tier1() {
     use crate::value_origins::CallableCandidate;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cases: serde_json::Value = serde_json::from_str(include_str!(
@@ -788,8 +803,11 @@ fn callable_values_activate_native_invocations_across_tier1() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+// Contract: [C9](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c9)
+// native analysis with supplied targets/seeds: JS/TS bound receiver/argument flow with supplied
+// callback candidate; no extraction proof.
 #[test]
-fn native_bound_callbacks_keep_receiver_and_argument_origins_separate() {
+fn c9_native_bound_callbacks_keep_receiver_and_argument_origins_separate() {
     use crate::value_origins::CallableCandidate;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cases: serde_json::Value = serde_json::from_str(include_str!(

@@ -41,8 +41,11 @@ fn environment_inventory_covers_all_procedural_tier1_languages() {
             .collect()
     );
 }
+// Contract: [B10](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b10)
+// native analysis with supplied archive identities/seeds: JS/TS source-derived shared-cell facts
+// and seeded value flow in supplied procedural archive.
 #[test]
-fn native_shared_declarations_reach_readers_across_tier1() {
+fn b10_native_shared_declarations_reach_readers_across_tier1() {
     let mut failures = Vec::new();
     for case in environment_cases() {
         if case["shared_mode"] == "closure_only" {
@@ -165,8 +168,12 @@ fn native_shared_declarations_reach_readers_across_tier1() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+// Contract: [B10](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b10)
+// Contract: [G4](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g4)
+// native analysis with supplied archive identities/seeds: JS/TS captured formal reaches separate
+// callback body through native environment facts.
 #[test]
-fn native_captures_link_owning_formals_to_separate_bodies_across_tier1() {
+fn b10_native_captures_link_owning_formals_to_separate_bodies_across_tier1() {
     let mut failures = Vec::new();
     for case in environment_cases().into_iter().flat_map(|case| {
         let mut variants = vec![case.clone()];

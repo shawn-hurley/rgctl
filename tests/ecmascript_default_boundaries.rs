@@ -198,20 +198,39 @@ fn grouped_arrow(ext: &str) {
 macro_rules! language {
     ($module:ident, $ext:literal) => {
         mod $module {
+            // Contract: [B6](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+            // Contract: [O7](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+            // Contract: [M2](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: shadowed imported constructor excludes both provider and
+            // decoy.
             #[test]
-            fn shadowed_constructor() {
+            fn b6_shadowed_constructor() {
                 super::shadowed_constructor($ext);
             }
+            // Contract: [M4](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m4)
+            // Contract: [M5](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+            // Contract: [M2](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: imported local forwarded as default by both export spellings.
             #[test]
-            fn imported_identifier() {
+            fn m4_imported_identifier() {
                 super::imported_identifier($ext);
             }
+            // Contract: [M3](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m3)
+            // Contract: [O7](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+            // Contract: [G2](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g2)
+            // source-to-final-graph: anonymous class source span, import Uses and Instantiates; no
+            // method call.
             #[test]
-            fn anonymous_class() {
+            fn m3_anonymous_class() {
                 super::anonymous_class($ext);
             }
+            // Contract: [M3](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m3)
+            // Contract: [G1](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g1)
+            // Contract: [G2](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g2)
+            // source-to-final-graph: grouped default arrow source span, target and identity across
+            // layout.
             #[test]
-            fn grouped_arrow() {
+            fn m3_grouped_arrow() {
                 super::grouped_arrow($ext);
             }
         }

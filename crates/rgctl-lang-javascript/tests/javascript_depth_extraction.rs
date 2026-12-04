@@ -4,8 +4,13 @@ use rgctl_lang_javascript::JavaScriptPlugin;
 use rgctl_plugin_api::{LanguagePlugin, RelationType, SymbolType};
 use std::path::Path;
 
+// Contract: [O7](../SPEC_GRAPH_CONTRACT.md#o7)
+// Contract: [M5](../SPEC_GRAPH_CONTRACT.md#m5)
+// Contract: [X3](../SPEC_GRAPH_CONTRACT.md#x3)
+// plugin extraction: exact generator/method inventory and native Instantiates ownership;
+// reexport/decorator references only.
 #[test]
-fn generators_exports_new_and_decorators() {
+fn o7_generators_exports_new_and_decorators() {
     let source = br#"
 function* gen() {
   yield 1;
@@ -67,6 +72,35 @@ class Order {}
             .any(|r| { r.relation_type == RelationType::AnnotatedWith && r.to == "controller" }),
         "class decorator missing: {:?}",
         out.relations
+    );
+    assert_eq!(
+        out.symbols
+            .iter()
+            .filter(|s| s.symbol_type == SymbolType::Function)
+            .map(|s| s.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["g", "gen", "list"].into_iter().collect(),
+        "exact callable declarations in the depth fixture"
+    );
+    assert!(
+        !out.relations
+            .iter()
+            .any(|r| r.relation_type == RelationType::Calls),
+        "declarations/yields/annotations alone do not create source calls"
+    );
+    let method = out
+        .symbols
+        .iter()
+        .find(|s| s.symbol_type == SymbolType::Function && s.name == "list")
+        .unwrap();
+    let owner = method.qualified_name.as_deref().unwrap_or(&method.name);
+    assert_eq!(
+        out.relations
+            .iter()
+            .filter(|r| r.relation_type == RelationType::Instantiates)
+            .map(|r| (r.from.as_str(), r.to.as_str()))
+            .collect::<std::collections::BTreeSet<_>>(),
+        [(owner, "Order")].into_iter().collect()
     );
 }
 

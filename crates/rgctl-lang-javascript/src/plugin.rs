@@ -1227,25 +1227,40 @@ mod tests {
         assert_eq!(plugin.file_extensions(), vec!["js", "jsx", "mjs", "cjs"]);
     }
 
+    // Contract: [B6](../SPEC_GRAPH_CONTRACT.md#b6)
+    // Contract: [G2](../SPEC_GRAPH_CONTRACT.md#g2)
+    // plugin extraction: exact ordinary declaration span, kind and ordered formal names.
     #[test]
-    fn test_extract_function() {
+    fn b6_test_extract_function() {
         let plugin = JavaScriptPlugin::new().unwrap();
         let source = b"function add(a, b) { return a + b; }";
         let symbols = plugin
             .extract_symbols(Path::new("test.js"), source)
             .unwrap();
 
-        assert!(!symbols.is_empty());
+        assert_eq!(symbols.len(), 1, "exact source function inventory");
         let add_fn = symbols
             .iter()
             .find(|s| s.name == "add")
             .expect("add function not found");
         assert_eq!(add_fn.symbol_type, SymbolType::Function);
-        assert_eq!(add_fn.parameters.len(), 2);
+        assert_eq!(
+            add_fn
+                .parameters
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(add_fn.start_byte, Some(0));
+        assert_eq!(add_fn.end_byte, Some(source.len() as u32));
     }
 
+    // Contract: [B21](../SPEC_GRAPH_CONTRACT.md#b21)
+    // Contract: [G2](../SPEC_GRAPH_CONTRACT.md#g2)
+    // plugin extraction: bound arrow name/kind and exact expression span.
     #[test]
-    fn test_extract_arrow_function() {
+    fn b21_test_extract_arrow_function() {
         let plugin = JavaScriptPlugin::new().unwrap();
         let source = b"const multiply = (x, y) => x * y;";
         let symbols = plugin
@@ -1255,10 +1270,23 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].symbol_type, SymbolType::Function);
         assert_eq!(symbols[0].name, "multiply");
+        let text = std::str::from_utf8(source).unwrap();
+        let expression = "(x, y) => x * y";
+        assert_eq!(
+            symbols[0].start_byte,
+            Some(text.find(expression).unwrap() as u32)
+        );
+        assert_eq!(
+            symbols[0].end_byte,
+            Some((text.find(expression).unwrap() + expression.len()) as u32)
+        );
     }
 
+    // Contract: [B21](../SPEC_GRAPH_CONTRACT.md#b21)
+    // plugin extraction: exact named/anonymous callable inventory; no map callback invocation
+    // claim.
     #[test]
-    fn test_extract_named_arrows_distinct() {
+    fn b21_test_extract_named_arrows_distinct() {
         let plugin = JavaScriptPlugin::new().unwrap();
         let source = br#"
 function declaredAdd(a, b) { return a + b; }
@@ -1275,6 +1303,22 @@ const api = { fetchAll: async () => 0 };
             .filter(|s| s.symbol_type == SymbolType::Function)
             .map(|s| s.name.as_str())
             .collect();
+        let ordinary = names
+            .iter()
+            .copied()
+            .filter(|n| !n.starts_with("anonymous@L"))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            ordinary,
+            ["declaredAdd", "arrowAdd", "arrowHelper", "fetchAll"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            names.len(),
+            5,
+            "exact callable inventory including one anonymous callback"
+        );
         assert!(names.contains(&"declaredAdd"), "{names:?}");
         assert!(names.contains(&"arrowAdd"), "{names:?}");
         assert!(names.contains(&"arrowHelper"), "{names:?}");
@@ -1293,8 +1337,11 @@ const api = { fetchAll: async () => 0 };
         );
     }
 
+    // Contract: [G1](../SPEC_GRAPH_CONTRACT.md#g1)
+    // plugin extraction: single source declaration without keyword duplicate; no identity-under-
+    // edit claim.
     #[test]
-    fn test_function_declaration_has_no_anonymous_duplicate() {
+    fn g1_test_function_declaration_has_no_anonymous_duplicate() {
         let plugin = JavaScriptPlugin::new().unwrap();
         let source = b"export function gamma(n) { return n + 1; }";
         let symbols = plugin
@@ -1318,21 +1365,36 @@ const api = { fetchAll: async () => 0 };
         );
     }
 
+    // Contract: [O1](../SPEC_GRAPH_CONTRACT.md#o1)
+    // Contract: [G2](../SPEC_GRAPH_CONTRACT.md#g2)
+    // plugin extraction: exact class kind/source span and declared fields where present.
     #[test]
-    fn test_extract_class() {
+    fn o1_test_extract_class() {
         let plugin = JavaScriptPlugin::new().unwrap();
         let source = b"class User { constructor(name) { this.name = name; } }";
         let symbols = plugin
             .extract_symbols(Path::new("test.js"), source)
             .unwrap();
 
-        assert!(!symbols.is_empty());
+        assert_eq!(
+            symbols
+                .iter()
+                .filter(|s| s.symbol_type == SymbolType::Class)
+                .count(),
+            1
+        );
         assert_eq!(symbols[0].name, "User");
         assert_eq!(symbols[0].symbol_type, SymbolType::Class);
+        assert_eq!(symbols[0].start_byte, Some(0));
+        assert_eq!(symbols[0].end_byte, Some(source.len() as u32));
     }
 
+    // Contract: [O1](../SPEC_GRAPH_CONTRACT.md#o1)
+    // Contract: [O7](../SPEC_GRAPH_CONTRACT.md#o7)
+    // plugin extraction: exact fields and explicit constructor ownership/formals; no instance
+    // value-flow claim.
     #[test]
-    fn test_extract_fields_and_constructor() {
+    fn o1_test_extract_fields_and_constructor() {
         let source = br#"
 class User {
   role = "user";
@@ -1349,8 +1411,14 @@ class User {
             .iter()
             .find(|s| s.name == "User" && s.symbol_type == SymbolType::Class)
             .expect("class");
-        assert!(class.fields.iter().any(|f| f.name == "role"));
-        assert!(class.fields.iter().any(|f| f.name == "name"));
+        assert_eq!(
+            class
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["role", "name"].into_iter().collect()
+        );
         let ctor = symbols
             .iter()
             .find(|s| {
@@ -1364,8 +1432,11 @@ class User {
         assert_eq!(ctor.parameters[0].name, "name");
     }
 
+    // Contract: [C1](../SPEC_GRAPH_CONTRACT.md#c1)
+    // plugin extraction: exact native caller/helper pair; downstream materialization covered
+    // separately.
     #[test]
-    fn test_extract_relations_calls() {
+    fn c1_test_extract_relations_calls() {
         let source = br#"
 function caller() {
     helper();
@@ -1377,42 +1448,77 @@ function helper() {}
         let path = Path::new("test.js");
         let symbols = plugin.extract_symbols(path, source).unwrap();
         let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| matches!(r.relation_type, RelationType::Calls) && r.to == "test.helper"),
-            "expected Calls -> helper, got {relations:?}"
+        let actual: std::collections::BTreeSet<_> = relations
+            .iter()
+            .filter(|r| r.relation_type == RelationType::Calls)
+            .map(|r| (r.from.as_str(), r.to.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [("test.caller", "test.helper")].into_iter().collect()
         );
     }
 
+    // Contract: [M1](../SPEC_GRAPH_CONTRACT.md#m1)
+    // Contract: [M2](../SPEC_GRAPH_CONTRACT.md#m2)
+    // plugin extraction: exact local/module/imported/type-only facts for mixed imports.
     #[test]
-    fn test_named_and_default_import() {
+    fn m1_test_named_and_default_import() {
         let source = br#"
 import express from 'express';
 import { foo, bar as Baz } from 'lodash';
 "#;
         let plugin = JavaScriptPlugin::new().unwrap();
         let symbols = plugin.extract_symbols(Path::new("a.js"), source).unwrap();
-        assert!(symbols.iter().any(|s| s.symbol_type == SymbolType::Import));
-        assert!(symbols.len() >= 2);
+        let bindings: std::collections::BTreeSet<_> = symbols
+            .iter()
+            .filter_map(|s| s.import_binding.as_deref())
+            .filter(|b| !b.exported)
+            .map(|b| {
+                (
+                    b.local.as_ref(),
+                    b.module.as_deref(),
+                    b.imported.as_deref(),
+                    b.type_only,
+                )
+            })
+            .collect();
+        assert_eq!(
+            bindings,
+            [
+                ("express", Some("express"), Some("default"), false),
+                ("foo", Some("lodash"), Some("foo"), false),
+                ("Baz", Some("lodash"), Some("bar"), false),
+            ]
+            .into_iter()
+            .collect()
+        );
     }
 
+    // Contract: [O5](../SPEC_GRAPH_CONTRACT.md#o5)
+    // plugin extraction: native extends target for a built-in base; no inherited dispatch claim.
     #[test]
-    fn test_class_extends_error() {
+    fn o5_test_class_extends_error() {
         let source = br#"class AppError extends Error {}"#;
         let plugin = JavaScriptPlugin::new().unwrap();
         let path = Path::new("err.js");
         let symbols = plugin.extract_symbols(path, source).unwrap();
         let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::Extends && r.to == "Error")
-        );
+        let class = symbols
+            .iter()
+            .find(|s| s.symbol_type == SymbolType::Class && s.name == "AppError")
+            .unwrap();
+        let from = class.qualified_name.as_deref().unwrap_or(&class.name);
+        let actual: std::collections::BTreeSet<_> = relations
+            .iter()
+            .filter(|r| r.relation_type == RelationType::Extends)
+            .map(|r| (r.from.as_str(), r.to.as_str()))
+            .collect();
+        assert_eq!(actual, [(from, "Error")].into_iter().collect());
     }
 
     #[test]
-    fn test_method_qualified_name_and_instantiates() {
+    fn o1_test_method_qualified_name_and_instantiates() {
         let source = br#"
 class OrderService {
   checkout() { return new OrderDto(); }
@@ -1435,8 +1541,10 @@ class OrderDto {}
         );
     }
 
+    // Contract: [O12](../SPEC_GRAPH_CONTRACT.md#o12)
+    // plugin extraction: computed dynamic call retains unresolved evidence.
     #[test]
-    fn test_unresolved_dynamic_call_metadata() {
+    fn o12_test_unresolved_dynamic_call_metadata() {
         let source = br#"
 function f(obj, key) { return obj[key](); }
 "#;
@@ -1454,14 +1562,44 @@ function f(obj, key) { return obj[key](); }
         );
     }
 
+    // Contract: [N1](../SPEC_GRAPH_CONTRACT.md#n1)
+    // Contract: [N2](../SPEC_GRAPH_CONTRACT.md#n2)
+    // Contract: [G2](../SPEC_GRAPH_CONTRACT.md#g2)
+    // plugin extraction: host literal require span/module facts and shadowed require negative
+    // control.
     #[test]
-    fn test_cjs_require_import() {
-        let source = br#"const fs = require('fs');"#;
+    fn n1_test_cjs_require_import() {
+        let source =
+            br#"const fs = require('fs'); function shadowed(require) { return require('decoy'); }"#;
         let plugin = JavaScriptPlugin::new().unwrap();
         let symbols = plugin.extract_symbols(Path::new("cjs.js"), source).unwrap();
-        assert!(symbols.iter().any(|s| {
-            s.symbol_type == SymbolType::Import
-                && s.metadata.get("module_system").and_then(|v| v.as_str()) == Some("cjs")
-        }));
+        let imports: Vec<_> = symbols
+            .iter()
+            .filter(|s| s.symbol_type == SymbolType::Import)
+            .collect();
+        assert_eq!(
+            imports.len(),
+            1,
+            "only the visible host require creates an import; {imports:#?}"
+        );
+        assert_eq!(imports[0].name, "fs");
+        assert_eq!(
+            imports[0]
+                .metadata
+                .get("module_system")
+                .and_then(|v| v.as_str()),
+            Some("cjs")
+        );
+        assert_eq!(
+            imports[0].metadata.get("module").and_then(|v| v.as_str()),
+            Some("fs")
+        );
+        let call = "require('fs')";
+        let text = std::str::from_utf8(source).unwrap();
+        assert_eq!(imports[0].start_byte, Some(text.find(call).unwrap() as u32));
+        assert_eq!(
+            imports[0].end_byte,
+            Some((text.find(call).unwrap() + call.len()) as u32)
+        );
     }
 }
