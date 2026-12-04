@@ -291,11 +291,65 @@ pub fn extract_cjs_require_symbols(
 ) -> Vec<Symbol> {
     const MAX_DEPTH: usize = 2048;
     let mut symbols = Vec::new();
+    let mut candidates = Vec::new();
+    static JS: rgctl_plugin_api::LanguageSemantics = rgctl_plugin_api::LanguageSemantics::new(
+        "javascript",
+        rgctl_plugin_api::CallNamespace::Values,
+        true,
+        crate::ecmascript_bindings::observe,
+    );
+    static TS: rgctl_plugin_api::LanguageSemantics = rgctl_plugin_api::LanguageSemantics::new(
+        "typescript",
+        rgctl_plugin_api::CallNamespace::Values,
+        true,
+        crate::ecmascript_bindings::observe,
+    );
+    let mut bindings =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(if language == "typescript" {
+            &TS
+        } else {
+            &JS
+        });
     let mut stack = vec![(root, 0usize)];
 
     while let Some((node, depth)) = stack.pop() {
         if depth > MAX_DEPTH {
             continue;
+        }
+        bindings.observe(node, source);
+        if matches!(
+            node.kind(),
+            "function_declaration" | "generator_function_declaration"
+        ) && let Some(name) = node.child_by_field_name("name")
+        {
+            let mut parent = node.parent();
+            for _ in 0..MAX_DEPTH {
+                let Some(scope) = parent else {
+                    break;
+                };
+                if matches!(scope.kind(), "program" | "statement_block" | "switch_body") {
+                    bindings.bind_value_in_range(
+                        name,
+                        node,
+                        source,
+                        scope.start_byte(),
+                        scope.end_byte(),
+                    );
+                    break;
+                }
+                parent = scope.parent();
+            }
+        }
+        let imported = match node.kind() {
+            "import_specifier" => node
+                .child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name")),
+            "namespace_import" => node.named_child(0),
+            "import_clause" => node.named_child(0).filter(|n| n.kind() == "identifier"),
+            _ => None,
+        };
+        if let Some(local) = imported {
+            bindings.bind_value_in_range(local, node, source, root.start_byte(), root.end_byte());
         }
         if node.kind() == "call_expression" {
             let is_require = node
@@ -303,27 +357,7 @@ pub fn extract_cjs_require_symbols(
                 .and_then(|f| f.utf8_text(source).ok())
                 == Some("require");
             if is_require && let Some(module) = require_module_argument(node, source) {
-                let mut meta = serde_json::json!({
-                    "language": language,
-                    "module_system": "cjs",
-                });
-                meta["module"] = serde_json::Value::String(module.clone());
-                let mut symbol = Symbol {
-                    name: module,
-                    symbol_type: SymbolType::Import,
-                    qualified_name: None,
-                    location: source_location(node, file_path),
-                    signature: None,
-                    return_type: None,
-                    parameters: vec![],
-                    fields: vec![],
-                    modifiers: vec![],
-                    documentation: None,
-                    metadata: meta,
-                    ..Default::default()
-                };
-                crate::spans::record_symbol_spans(&mut symbol, node, None);
-                symbols.push(symbol);
+                candidates.push((node, module));
             }
         }
 
@@ -334,6 +368,33 @@ pub fn extract_cjs_require_symbols(
         }
     }
 
+    let values = bindings.value_visibility();
+    for (node, module) in candidates {
+        if values.contains("require", node.start_byte()) {
+            continue;
+        }
+        let mut meta = serde_json::json!({
+            "language": language,
+            "module_system": "cjs",
+        });
+        meta["module"] = serde_json::Value::String(module.clone());
+        let mut symbol = Symbol {
+            name: module,
+            symbol_type: SymbolType::Import,
+            qualified_name: None,
+            location: source_location(node, file_path),
+            signature: None,
+            return_type: None,
+            parameters: vec![],
+            fields: vec![],
+            modifiers: vec![],
+            documentation: None,
+            metadata: meta,
+            ..Default::default()
+        };
+        crate::spans::record_symbol_spans(&mut symbol, node, None);
+        symbols.push(symbol);
+    }
     symbols
 }
 
@@ -417,7 +478,7 @@ pub fn extract_class_extends_relations(
     // JavaScript: `class_heritage` is `extends <expression>` (no `extends_clause` node).
     let mut cursor = heritage.walk();
     for child in heritage.children(&mut cursor) {
-        if child.kind() == "extends" {
+        if matches!(child.kind(), "extends" | "implements_clause") {
             continue;
         }
         if let Some(base) = type_name_from_node(child, source) {

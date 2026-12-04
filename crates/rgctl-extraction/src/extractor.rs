@@ -434,6 +434,15 @@ impl Extractor {
         use std::time::Instant;
 
         let mut profile = Pass1Profile::default();
+        // Register only referenced catalog entries, before this source file's
+        // tracker batch: a shared intrinsic is not owned by its first caller.
+        for call in extraction
+            .relations
+            .iter()
+            .filter_map(|r| r.standard_call.as_deref())
+        {
+            builder.register_standard_callable(call.callable);
+        }
         builder.begin_file_batch(&extraction.path);
         if let Ok(plugin) = self
             .registry

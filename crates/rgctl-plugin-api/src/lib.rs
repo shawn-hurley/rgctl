@@ -3,6 +3,8 @@
 //! This module defines the core plugin system for language and configuration format support.
 //! Plugins enable extraction of symbols, relationships, and complexity metrics from source code.
 
+mod standard_library;
+pub use standard_library::{StandardCall, StandardCallRole, StandardCallable};
 mod ast_handlers;
 mod call_extraction;
 mod dispatch;
@@ -614,6 +616,11 @@ pub struct ImportCall {
 /// A relationship between symbols (calls, uses, implements, extends, etc.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Relation {
+    /// Proven standard API identity and originating invocation, separate from
+    /// ordinary name/receiver guesses. Present only for summarized operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_call: Option<Box<StandardCall>>,
+
     /// Source symbol identifier
     pub from: String,
 
@@ -856,6 +863,7 @@ impl Relation {
 impl Default for Relation {
     fn default() -> Self {
         Self {
+            standard_call: None,
             from: String::new(),
             to: String::new(),
             import_call: None,

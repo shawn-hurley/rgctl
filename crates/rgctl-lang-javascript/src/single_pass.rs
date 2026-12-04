@@ -202,6 +202,7 @@ pub fn extract_all_single_pass_in_repo(
     let dispatch = js_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
+    let mut array_prototype_exposed = false;
     let mut lexical_targets =
         rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
@@ -223,8 +224,13 @@ pub fn extract_all_single_pass_in_repo(
             }
             Visit::Pre(node, depth) => {
                 if depth > AST_MAX_DEPTH {
+                    array_prototype_exposed = true;
                     continue;
                 }
+                array_prototype_exposed |=
+                    rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
+                        node, source,
+                    );
 
                 lexical_targets.observe(node, source);
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
@@ -479,6 +485,16 @@ pub fn extract_all_single_pass_in_repo(
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
     let receivers = crate::semantics::ReceiverTargets::new(root, source, &result.symbols, &values);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+        &result.symbols,
+        result
+            .file_namespace
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned(),
+        array_prototype_exposed,
+    );
+    let mut standard_callbacks = Vec::new();
     for (node, range) in constructor_sites {
         crate::semantics::annotate_import_call(
             node,
@@ -495,8 +511,17 @@ pub fn extract_all_single_pass_in_repo(
             source,
             &import_index,
             &values,
+            &mut result.relations[range.clone()],
+        );
+        standard_calls.annotate(
+            node,
+            source,
+            &values,
+            &import_index,
             &mut result.relations[range],
+            &mut standard_callbacks,
         );
     }
+    result.relations.extend(standard_callbacks);
     Ok(result)
 }

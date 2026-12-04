@@ -570,8 +570,13 @@ impl JavaScriptPlugin {
             rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
         let mut import_call_sites = Vec::new();
+        let mut array_prototype_exposed = false;
 
         while let Some((node, depth)) = stack.pop() {
+            array_prototype_exposed |=
+                rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
+                    node, source,
+                );
             lexical_targets.observe(node, source);
             if depth > MAX_TREE_DEPTH {
                 continue;
@@ -591,6 +596,12 @@ impl JavaScriptPlugin {
         lexical_targets.apply(file_path, symbols, relations);
         let receivers = crate::semantics::ReceiverTargets::new(root, source, symbols, &values);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+            symbols,
+            rgctl_plugin_helpers::qualified_names::file_module(file_path),
+            array_prototype_exposed,
+        );
+        let mut standard_callbacks = Vec::new();
         for (node, range) in import_call_sites {
             receivers.annotate(node, source, &values, &mut relations[range.clone()]);
             crate::semantics::annotate_import_call(
@@ -598,9 +609,18 @@ impl JavaScriptPlugin {
                 source,
                 &import_index,
                 &values,
+                &mut relations[range.clone()],
+            );
+            standard_calls.annotate(
+                node,
+                source,
+                &values,
+                &import_index,
                 &mut relations[range],
+                &mut standard_callbacks,
             );
         }
+        relations.extend(standard_callbacks);
     }
 
     pub(crate) fn is_unresolved_callee(&self, func: Node, source: &[u8]) -> bool {
