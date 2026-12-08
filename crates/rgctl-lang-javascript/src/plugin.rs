@@ -570,8 +570,13 @@ impl JavaScriptPlugin {
             rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
         let mut import_call_sites = Vec::new();
+        let mut array_prototype_exposed = false;
 
         while let Some((node, depth)) = stack.pop() {
+            array_prototype_exposed |=
+                rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
+                    node, source,
+                );
             lexical_targets.observe(node, source);
             if depth > MAX_TREE_DEPTH {
                 continue;
@@ -591,6 +596,12 @@ impl JavaScriptPlugin {
         lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
         let receivers = crate::semantics::ReceiverTargets::new(root, source, symbols, &values);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+            symbols,
+            rgctl_plugin_helpers::qualified_names::file_module(file_path),
+            array_prototype_exposed,
+        );
+        let mut standard_callbacks = Vec::new();
         for (node, range) in import_call_sites {
             receivers.annotate(node, source, &values, &mut relations[range.clone()]);
             crate::semantics::annotate_import_call(
@@ -598,9 +609,18 @@ impl JavaScriptPlugin {
                 source,
                 &import_index,
                 &values,
+                &mut relations[range.clone()],
+            );
+            standard_calls.annotate(
+                node,
+                source,
+                &values,
+                &import_index,
                 &mut relations[range],
+                &mut standard_callbacks,
             );
         }
+        relations.extend(standard_callbacks);
     }
 
     pub(crate) fn is_unresolved_callee(&self, func: Node, source: &[u8]) -> bool {
@@ -1212,256 +1232,5 @@ impl LanguagePlugin for JavaScriptPlugin {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_javascript_plugin_language_id() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        assert_eq!(plugin.language_id(), "javascript");
-    }
-
-    #[test]
-    fn test_javascript_plugin_file_extensions() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        assert_eq!(plugin.file_extensions(), vec!["js", "jsx", "mjs", "cjs"]);
-    }
-
-    #[test]
-    fn test_extract_function() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let source = b"function add(a, b) { return a + b; }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.js"), source)
-            .unwrap();
-
-        assert!(!symbols.is_empty());
-        let add_fn = symbols
-            .iter()
-            .find(|s| s.name == "add")
-            .expect("add function not found");
-        assert_eq!(add_fn.symbol_type, SymbolType::Function);
-        assert_eq!(add_fn.parameters.len(), 2);
-    }
-
-    #[test]
-    fn test_extract_arrow_function() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let source = b"const multiply = (x, y) => x * y;";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.js"), source)
-            .unwrap();
-
-        assert_eq!(symbols.len(), 1);
-        assert_eq!(symbols[0].symbol_type, SymbolType::Function);
-        assert_eq!(symbols[0].name, "multiply");
-    }
-
-    #[test]
-    fn test_extract_named_arrows_distinct() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let source = br#"
-function declaredAdd(a, b) { return a + b; }
-const arrowAdd = (a, b) => a + b;
-const arrowHelper = () => 1;
-const api = { fetchAll: async () => 0 };
-[1].map(x => x + 1);
-"#;
-        let symbols = plugin
-            .extract_symbols(Path::new("arrows.js"), source)
-            .unwrap();
-        let names: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Function)
-            .map(|s| s.name.as_str())
-            .collect();
-        assert!(names.contains(&"declaredAdd"), "{names:?}");
-        assert!(names.contains(&"arrowAdd"), "{names:?}");
-        assert!(names.contains(&"arrowHelper"), "{names:?}");
-        assert!(names.contains(&"fetchAll"), "{names:?}");
-        assert!(
-            names.iter().any(|n| n.starts_with("anonymous@L")),
-            "callback should stay span-disambiguated anonymous: {names:?}"
-        );
-        assert_eq!(
-            names
-                .iter()
-                .filter(|n| n.starts_with("anonymous@L"))
-                .count(),
-            1,
-            "only the map callback should be anonymous, got {names:?}"
-        );
-    }
-
-    #[test]
-    fn test_function_declaration_has_no_anonymous_duplicate() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let source = b"export function gamma(n) { return n + 1; }";
-        let symbols = plugin
-            .extract_symbols(Path::new("gamma.js"), source)
-            .unwrap();
-        let fns: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Function)
-            .map(|s| s.name.as_str())
-            .collect();
-        assert_eq!(fns, vec!["gamma"], "unexpected functions: {fns:?}");
-        let exports: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Import)
-            .map(|s| s.name.as_str())
-            .collect();
-        assert_eq!(exports, vec!["export:gamma"]);
-        assert!(
-            !exports.iter().any(|name| name.contains("return")),
-            "export identity must not include the function body: {exports:?}"
-        );
-    }
-
-    #[test]
-    fn test_extract_class() {
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let source = b"class User { constructor(name) { this.name = name; } }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.js"), source)
-            .unwrap();
-
-        assert!(!symbols.is_empty());
-        assert_eq!(symbols[0].name, "User");
-        assert_eq!(symbols[0].symbol_type, SymbolType::Class);
-    }
-
-    #[test]
-    fn test_extract_fields_and_constructor() {
-        let source = br#"
-class User {
-  role = "user";
-  constructor(name) {
-    this.name = name;
-  }
-}
-"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let symbols = plugin
-            .extract_symbols(Path::new("User.js"), source)
-            .unwrap();
-        let class = symbols
-            .iter()
-            .find(|s| s.name == "User" && s.symbol_type == SymbolType::Class)
-            .expect("class");
-        assert!(class.fields.iter().any(|f| f.name == "role"));
-        assert!(class.fields.iter().any(|f| f.name == "name"));
-        let ctor = symbols
-            .iter()
-            .find(|s| {
-                s.symbol_type == SymbolType::Function
-                    && s.metadata.get("is_constructor").and_then(|v| v.as_bool()) == Some(true)
-            })
-            .expect("constructor");
-        assert_eq!(ctor.name, "User");
-        assert_eq!(ctor.qualified_name.as_deref(), Some("User.<init>"));
-        assert_eq!(ctor.parameters.len(), 1);
-        assert_eq!(ctor.parameters[0].name, "name");
-    }
-
-    #[test]
-    fn test_extract_relations_calls() {
-        let source = br#"
-function caller() {
-    helper();
-}
-
-function helper() {}
-"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let path = Path::new("test.js");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| matches!(r.relation_type, RelationType::Calls) && r.to == "test.helper"),
-            "expected Calls -> helper, got {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_named_and_default_import() {
-        let source = br#"
-import express from 'express';
-import { foo, bar as Baz } from 'lodash';
-"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let symbols = plugin.extract_symbols(Path::new("a.js"), source).unwrap();
-        assert!(symbols.iter().any(|s| s.symbol_type == SymbolType::Import));
-        assert!(symbols.len() >= 2);
-    }
-
-    #[test]
-    fn test_class_extends_error() {
-        let source = br#"class AppError extends Error {}"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let path = Path::new("err.js");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::Extends && r.to == "Error")
-        );
-    }
-
-    #[test]
-    fn test_method_qualified_name_and_instantiates() {
-        let source = br#"
-class OrderService {
-  checkout() { return new OrderDto(); }
-}
-class OrderDto {}
-"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let path = Path::new("svc.js");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let checkout = symbols.iter().find(|s| s.name == "checkout").unwrap();
-        assert_eq!(
-            checkout.qualified_name.as_deref(),
-            Some("OrderService.checkout")
-        );
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::Instantiates && r.to == "OrderDto")
-        );
-    }
-
-    #[test]
-    fn test_unresolved_dynamic_call_metadata() {
-        let source = br#"
-function f(obj, key) { return obj[key](); }
-"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let path = Path::new("dyn.js");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        let call = relations
-            .iter()
-            .find(|r| r.relation_type == RelationType::Calls)
-            .expect("call");
-        assert_eq!(
-            call.metadata.get("unresolved").and_then(|v| v.as_bool()),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn test_cjs_require_import() {
-        let source = br#"const fs = require('fs');"#;
-        let plugin = JavaScriptPlugin::new().unwrap();
-        let symbols = plugin.extract_symbols(Path::new("cjs.js"), source).unwrap();
-        assert!(symbols.iter().any(|s| {
-            s.symbol_type == SymbolType::Import
-                && s.metadata.get("module_system").and_then(|v| v.as_str()) == Some("cjs")
-        }));
-    }
-}
+#[path = "tests/plugin_tests.rs"]
+mod tests;

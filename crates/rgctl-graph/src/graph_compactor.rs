@@ -30,6 +30,11 @@ pub struct DeltaSegment {
     pub new_nodes: Vec<Node>,
     /// Freshly extracted edges from the delta extract (and optional relation rebuild).
     pub new_edges: Vec<Edge>,
+    /// Shared sources receiving additional contributions, rather than a complete
+    /// replacement of their outgoing edges. Base edges survive only if the
+    /// original source itself was not invalidated. Ordinary source declarations
+    /// must use the default replacement behavior.
+    pub additive_sources: HashSet<Uuid>,
 }
 
 impl DeltaSegment {
@@ -216,6 +221,7 @@ impl<'a> GraphCompactor<'a> {
 
         let mut stats = CompactStats::default();
         let mut entries = Vec::new();
+        let mut additive_base_sources = HashSet::new();
 
         for idx in 0..self.base.node_count() {
             if self.base.node_type_at(idx)? == crate::schema::NodeType::CallableSet {
@@ -231,6 +237,9 @@ impl<'a> GraphCompactor<'a> {
                 continue;
             }
             let row_id = self.base.node_id_at(idx)?;
+            if self.delta.additive_sources.contains(&row_id) {
+                additive_base_sources.insert(row_id);
+            }
             entries.push(CompactNodeEntry {
                 id: row_id,
                 source: CompactNodeSource::Base(idx),
@@ -298,11 +307,18 @@ impl<'a> GraphCompactor<'a> {
             }
         }
 
-        // Source-site edges are replaced when their caller is re-extracted.
+        // Keep base edges only when both endpoints are alive and the source (`from`)
+        // is still a kept base node (its file was not invalidated). Invalidated-source
+        // edges are replaced by `delta.new_edges` so omitted CALLs stay omitted (#124).
+        // An unchanged shared source can also receive additive contributions from
+        // a new caller; replacing its duplicate node must retain its old members.
         let mut edge_meta: Vec<(Uuid, Uuid, u8, [u8; 7])> = Vec::new();
         self.base
             .for_each_edge_with_pad(|from, to, edge_type, pad| {
-                if source_is_base(&entries, from) && node_alive(&entries, to) {
+                if (source_is_base(&entries, from)
+                    || (additive_base_sources.contains(&from) && node_alive(&entries, from)))
+                    && node_alive(&entries, to)
+                {
                     edge_meta.push((from, to, edge_type_to_u8(edge_type), pad));
                     stats.edges_kept += 1;
                 } else {

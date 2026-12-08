@@ -29,8 +29,10 @@ fn exact_callees(nodes: &[Node], edges: &[Edge], caller: &Node, expected: &[&Nod
     );
 }
 
+// Contract: [TS12](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts12)
+// source-to-final-graph: generic calls share one body; constraints create no executable call.
 #[test]
-fn generic_instantiations_share_one_definition_and_type_constraints_do_not_call() {
+fn ts12_generic_instantiations_share_one_definition_and_type_constraints_do_not_call() {
     let (nodes, edges) = graph(&[(
         "generic.ts",
         r#"
@@ -54,8 +56,10 @@ function run(value: Sized): Sized {
     );
 }
 
+// Contract: [TS5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts5)
+// source-to-final-graph: exact interface Extends and class Implements topology.
 #[test]
-fn multiple_interface_inheritance_and_implementation_have_exact_endpoints() {
+fn ts5_multiple_interface_inheritance_and_implementation_have_exact_endpoints() {
     let (nodes, edges) = graph(&[(
         "contracts.ts",
         r#"
@@ -96,8 +100,10 @@ class Memory implements Store<string>, Unrelated {
     }
 }
 
+// Contract: [B6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+// source-to-final-graph: destructured alias blocks module-function capture with per-site proof.
 #[test]
-fn destructured_callback_parameter_shadows_same_named_module_function() {
+fn b6_destructured_callback_parameter_shadows_same_named_module_function() {
     let source = r#"
 function helper(): number { return 1; }
 function shadowed({ callback: helper }: { callback: () => number }): number {
@@ -137,8 +143,10 @@ function direct(): number { return helper(); }
     );
 }
 
+// Contract: [B7](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b7)
+// source-to-final-graph: catch-local shadowing and outer binding restoration.
 #[test]
-fn catch_binding_does_not_leak_outside_its_block() {
+fn b7_catch_binding_does_not_leak_outside_its_block() {
     let (nodes, edges) = graph(&[(
         "catch_scope.ts",
         r#"
@@ -164,8 +172,10 @@ function after(): number {
     exact_callees(&nodes, &edges, after, &[helper]);
 }
 
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: import alias selects exact provider and source binding.
 #[test]
-fn named_import_alias_selects_exporting_module_among_same_named_functions() {
+fn m1_named_import_alias_selects_exporting_module_among_same_named_functions() {
     let source = "import { convert as selected } from './left'; export function run(): number { return selected(); }";
     let built = graph_with_facts(&[
         ("left.ts", "export function convert(): number { return 1; }"),
@@ -211,8 +221,10 @@ fn named_import_alias_selects_exporting_module_among_same_named_functions() {
     );
 }
 
+// Contract: [TS20](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts20)
+// source-to-final-graph: namespace-qualified function targets; no runtime initializer claim.
 #[test]
-fn namespace_qualified_calls_keep_same_named_functions_distinct() {
+fn ts20_namespace_qualified_calls_keep_same_named_functions_distinct() {
     let (nodes, edges) = graph(&[(
         "namespaces.ts",
         r#"
@@ -251,8 +263,12 @@ function red(): number { return Red.paint(); }
     }
 }
 
+// Contract: [TS1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts1)
+// Contract: [TS3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts3)
+// Contract: [L6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#l6)
+// source-to-final-graph: type syntax and inert text add no runtime Calls.
 #[test]
-fn type_queries_and_type_imports_do_not_create_executable_calls() {
+fn ts1_type_queries_and_type_imports_do_not_create_executable_calls() {
     let (nodes, edges) = graph(&[
         ("types.ts", "export interface Shape { area(): number; }"),
         (
@@ -325,8 +341,11 @@ fn prove_site(
     );
 }
 
+// Contract: [B6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+// Contract: [F10](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f10)
+// source-to-final-graph: alias binding differs from property key; unrelated body calls survive.
 #[test]
-fn destructured_parameter_binds_value_alias_but_preserves_property_key_and_body_calls() {
+fn b6_destructured_parameter_binds_value_alias_but_preserves_property_key_and_body_calls() {
     let source = r#"
 function helper(): number { return 1; }
 function callback(): number { return 2; }
@@ -451,8 +470,11 @@ fn missing_import_fixture() -> (AcceptanceGraph, &'static str) {
     )
 }
 
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// Contract: [G3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g3)
+// source-to-final-graph: unavailable import Uses excludes declaration decoys.
 #[test]
-fn missing_import_alias_usage_links_its_source_binding_without_decoy_capture() {
+fn m1_missing_import_alias_usage_links_its_source_binding_without_decoy_capture() {
     let (built, source) = missing_import_fixture();
     let file = "missing_consumer.ts";
     let binding = import_binding(&built.nodes, file, source, r#"convert as selected"#);
@@ -484,8 +506,11 @@ fn missing_import_alias_usage_links_its_source_binding_without_decoy_capture() {
     import_usage_at(&built, file, source, "selected()", caller, binding);
 }
 
+// Contract: [G9](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g9)
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: snapshot-backed binding search by alias/original.
 #[test]
-fn missing_import_binding_is_searchable_by_alias_and_qualified_original() {
+fn g9_missing_import_binding_is_searchable_by_alias_and_qualified_original() {
     let (built, source) = missing_import_fixture();
     let binding = import_binding(
         &built.nodes,
@@ -502,8 +527,11 @@ fn missing_import_binding_is_searchable_by_alias_and_qualified_original() {
     );
 }
 
+// Contract: [B6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+// Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+// source-to-final-graph: shadowed callback retains its site without hidden import Uses.
 #[test]
-fn parameter_shadowing_blocks_import_usage_only_in_its_function() {
+fn b6_parameter_shadowing_blocks_import_usage_only_in_its_function() {
     let file = "alias_shadow.ts";
     let source = r#"import { convert as selected } from 'vendor'; function shadowed(selected: (value: number) => number): number { return selected(1); } function restored(): number { return selected(2); }"#;
     let built = graph_with_facts(&[(file, source)]);
@@ -592,8 +620,10 @@ mod receiver_binding_contract {
         found[0]
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: any receiver excludes same-file free function.
     #[test]
-    fn any_receiver_does_not_capture_a_same_file_free_function() {
+    fn c3_any_receiver_does_not_capture_a_same_file_free_function() {
         let source = r#"
 function inspect(): number { return 1; }
 function run(value: any): number { return value.inspect(); }
@@ -606,8 +636,10 @@ function run(value: any): number { return value.inspect(); }
         exact_callees(&built.nodes, &built.edges, run, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: unavailable receiver type excludes unrelated free function.
     #[test]
-    fn external_receiver_does_not_capture_a_cross_file_free_function() {
+    fn c3_external_receiver_does_not_capture_a_cross_file_free_function() {
         // The valid vendor type and its member declaration are outside this graph.
         let source = r#"
 import type { Client } from 'vendor';
@@ -627,8 +659,10 @@ export function run(value: Client): number { return value.inspect(); }
         exact_callees(&built.nodes, &built.edges, run, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // source-to-final-graph: any receiver excludes foreign-language function.
     #[test]
-    fn any_receiver_does_not_capture_a_unique_foreign_function() {
+    fn c3_any_receiver_does_not_capture_a_unique_foreign_function() {
         let source = "export function run(value: any): number { return value.inspect(); }";
         let built = graph_with_facts(&[
             ("foreign_receiver.ts", source),
@@ -648,8 +682,11 @@ export function run(value: Client): number { return value.inspect(); }
         exact_callees(&built.nodes, &built.edges, run, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // Contract: [O1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o1)
+    // source-to-final-graph: any receiver excludes unrelated class method.
     #[test]
-    fn any_receiver_does_not_capture_an_unrelated_class_method() {
+    fn c3_any_receiver_does_not_capture_an_unrelated_class_method() {
         let source = r#"
 class Decoy { inspect(): number { return 1; } }
 function run(value: any): number { return value.inspect(); }
@@ -669,8 +706,12 @@ function run(value: any): number { return value.inspect(); }
         exact_callees(&built.nodes, &built.edges, run, &[]);
     }
 
+    // Contract: [C3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+    // Contract: [TS20](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts20)
+    // source-to-final-graph: typed receiver, free and namespace calls retain distinct per-site
+    // targets.
     #[test]
-    fn concrete_receiver_and_real_free_and_qualified_calls_keep_exact_targets() {
+    fn c3_concrete_receiver_and_real_free_and_qualified_calls_keep_exact_targets() {
         let source = r#"
 class Client { inspect(): number { return 1; } }
 class Decoy { inspect(): number { return 2; } }
@@ -730,8 +771,11 @@ function run(value: Client): number {
         );
     }
 
+    // Contract: [TS5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts5)
+    // source-to-final-graph: declaration-level interface endpoint only; does not prove a concrete
+    // runtime body.
     #[test]
-    fn constrained_generic_receiver_calls_its_interface_contract_only() {
+    fn ts5_constrained_generic_receiver_calls_its_interface_contract_only() {
         let source = r#"
 interface Inspectable { inspect(): number; }
 class First implements Inspectable { inspect(): number { return 1; } }
@@ -922,14 +966,24 @@ export function unrelated(): number { return 1; }
         ]
     }
 
+    // Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+    // Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+    // Contract: [G3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g3)
+    // Contract: [G9](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g9)
+    // source-to-final-graph: distinct import/export roles share only the actual target, including
+    // snapshot search.
     #[test]
-    fn import_and_reexport_keep_distinct_source_ids_and_share_only_the_actual_target() {
+    fn m1_import_and_reexport_keep_distinct_source_ids_and_share_only_the_actual_target() {
         let built = graph_with_facts(&[("provider.ts", PROVIDER), ("consumer.ts", CONSUMER)]);
         assert_contract(&built, CONSUMER);
     }
 
+    // Contract: [G1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g1)
+    // Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+    // Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+    // source-to-final-graph: source import/reexport roles survive layout and unrelated body edits.
     #[test]
-    fn import_role_ids_survive_layout_and_unrelated_body_edits() {
+    fn g1_import_role_ids_survive_layout_and_unrelated_body_edits() {
         let before = graph_with_facts(&[("provider.ts", PROVIDER), ("consumer.ts", CONSUMER)]);
         let ids = assert_contract(&before, CONSUMER);
         for (consumer, provider) in [
@@ -1010,8 +1064,13 @@ export function unrelated(): number { return 1; }
         );
     }
 
+    // Contract: [G6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g6)
+    // Contract: [G5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g5)
+    // Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+    // Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+    // source-to-final-graph: actual disk-cache hits and memory/spill/snapshot role equivalence.
     #[test]
-    fn source_import_roles_have_memory_spill_and_disk_facts_cache_parity() {
+    fn g6_source_import_roles_have_memory_spill_and_disk_facts_cache_parity() {
         let directory = tempfile::tempdir().unwrap();
         let cold_cache = Arc::new(rgctl_extraction::FactsCache::new());
         let cold_extractor = Extractor::new(Arc::clone(acceptance_registry()))

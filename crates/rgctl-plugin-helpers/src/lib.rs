@@ -3,6 +3,9 @@
 pub mod callable_identity;
 pub mod complexity;
 pub mod ecmascript;
+pub mod ecmascript_bindings;
+pub mod ecmascript_receivers;
+pub mod ecmascript_standard_calls;
 pub mod framework;
 pub mod go;
 pub mod green_cst;

@@ -102,8 +102,12 @@ fn lookup_inventory_matches_every_procedural_tier1_language() {
             .collect()
     );
 }
+// Contract: [O12](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o12)
+// Contract: [C3](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+// native analysis with supplied targets/seeds: JS/TS computed member receiver/selector flow with
+// supplied compatible candidates.
 #[test]
-fn native_member_values_retain_receiver_selector_and_all_compatible_targets() {
+fn o12_native_member_values_retain_receiver_selector_and_all_compatible_targets() {
     let mut failures = Vec::new();
     for case in lookup_cases() {
         let language = case["language"].as_str().unwrap();
@@ -219,8 +223,11 @@ fn native_member_values_retain_receiver_selector_and_all_compatible_targets() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+// Contract: [O7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+// native analysis with supplied targets/seeds: JS/TS constructor versus instance origins with
+// supplied ConstructorCandidate.
 #[test]
-fn native_constructor_references_produce_canonical_instances_across_tier1() {
+fn o7_native_constructor_references_produce_canonical_instances_across_tier1() {
     let mut failures = Vec::new();
     for case in lookup_cases() {
         if case["constructor_mode"] == "not_native" {
@@ -274,8 +281,13 @@ fn native_constructor_references_produce_canonical_instances_across_tier1() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+// Contract: [O7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+// Contract: [O14](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o14)
+// Contract: [C2](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c2)
+// native analysis with supplied targets/seeds: JS/TS constructor aliases/registries and
+// Object.create without constructor body execution.
 #[test]
-fn constructor_aliases_registries_and_prototypes_keep_canonical_evidence() {
+fn o7_constructor_aliases_registries_and_prototypes_keep_canonical_evidence() {
     for case in lookup_cases() {
         let language = case["language"].as_str().unwrap();
         if !matches!(
@@ -346,8 +358,11 @@ fn constructor_aliases_registries_and_prototypes_keep_canonical_evidence() {
     }
 }
 
+// Contract: [O7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+// native analysis with supplied targets/seeds: JS/TS constructed receiver/formal flow with
+// supplied constructor target.
 #[test]
-fn explicit_constructor_bodies_bind_instances_and_arguments_separately() {
+fn o7_explicit_constructor_bodies_bind_instances_and_arguments_separately() {
     let mut failures = Vec::new();
     for case in lookup_cases() {
         let language = case["language"].as_str().unwrap();
@@ -473,8 +488,11 @@ fn constructor_reference_validation_and_budgets_remain_explicit() {
     );
 }
 
+// Contract: [O8](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o8)
+// native analysis with supplied targets/seeds: JS/TS conservative returned-object alternatives and
+// diagnostics, not exact replacement dispatch.
 #[test]
-fn ecma_constructor_object_returns_remain_possible_without_typing_the_constructor() {
+fn o8_ecma_constructor_object_returns_remain_possible_without_typing_the_constructor() {
     for case in lookup_cases()
         .into_iter()
         .filter(|c| matches!(c["language"].as_str(), Some("javascript" | "typescript")))
@@ -547,8 +565,12 @@ fn native_lookup_boundaries_do_not_confuse_receives_resources_or_arbitrary_getat
     }
 }
 
+// Contract: [G2](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g2)
+// Contract: [O7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+// native analysis with supplied targets/seeds: JS/TS constructor CFG location aliases select the
+// same source span.
 #[test]
-fn ecma_constructor_locations_support_indexed_names_and_source_aliases() {
+fn g2_ecma_constructor_locations_support_indexed_names_and_source_aliases() {
     for case in lookup_cases()
         .into_iter()
         .filter(|c| matches!(c["language"].as_str(), Some("javascript" | "typescript")))

@@ -121,8 +121,11 @@ fn deferred_inventory_covers_every_procedural_tier1_language() {
             .collect()
     );
 }
+// Contract: [F14](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f14)
+// native analysis with supplied targets/seeds: JS/TS awaited origin flow with supplied invocation
+// target; no thenable-hook coverage.
 #[test]
-fn native_awaits_and_suspend_calls_keep_factory_origins_across_tier1() {
+fn f14_native_awaits_and_suspend_calls_keep_factory_origins_across_tier1() {
     let mut failures = Vec::new();
     for case in deferred_cases() {
         if case["await_mode"] == "not_native" {
@@ -159,8 +162,11 @@ fn native_awaits_and_suspend_calls_keep_factory_origins_across_tier1() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+// Contract: [F15](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f15)
+// native analysis with supplied targets/seeds: JS/TS container/yield/terminal value separation
+// with supplied invocation target.
 #[test]
-fn native_generator_readers_keep_containers_yields_and_terminal_returns_distinct() {
+fn f15_native_generator_readers_keep_containers_yields_and_terminal_returns_distinct() {
     let mut failures = Vec::new();
     for case in deferred_cases() {
         if case["generator_mode"] == "not_modeled" {
@@ -369,8 +375,12 @@ fn empty_dart_generators_retain_identity_and_yield_references_round_trip() {
     assert!(!cfg.operands.valid_references());
 }
 
+// Contract: [F16](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f16)
+// Contract: [G10](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g10)
+// native analysis with supplied targets/seeds: JavaScript empty generator and conservative
+// delegation diagnostics/limits; not resolved yield-star flow.
 #[test]
-fn ecma_empty_and_delegated_generators_keep_container_identity_and_query_limits() {
+fn f16_ecma_empty_and_delegated_generators_keep_container_identity_and_query_limits() {
     let case = deferred_cases()
         .into_iter()
         .find(|c| c["language"] == "javascript")

@@ -174,8 +174,13 @@ fn same_graph(left: &AcceptanceGraph, right: &AcceptanceGraph) {
     assert_eq!(edges(left), edges(right), "exact persisted topology");
 }
 
+// Contract: [G6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g6)
+// Contract: [G5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g5)
+// Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+// source-to-final-graph: JS/TS disk facts-cache hits, reordered parallel stream and persisted
+// spill equality.
 #[test]
-fn default_imports_survive_disk_facts_hits_parallel_stream_and_spill() {
+fn g6_default_imports_survive_disk_facts_hits_parallel_stream_and_spill() {
     for extension in ["js", "ts"] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("repo");
@@ -264,8 +269,11 @@ fn discover(root: &Path, extra: &[&str]) {
     );
 }
 
+// Contract: [G7](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g7)
+// Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+// source-to-final-graph: JS/TS real CLI incremental retarget versus cold rebuild.
 #[test]
-fn incremental_default_retarget_removes_old_edge_without_changing_declaration_ids() {
+fn g7_incremental_default_retarget_removes_old_edge_without_changing_declaration_ids() {
     for extension in ["js", "ts"] {
         let directory = tempfile::tempdir().unwrap();
         for (file, source) in files(extension) {
@@ -314,8 +322,11 @@ fn incremental_default_retarget_removes_old_edge_without_changing_declaration_id
     }
 }
 
+// Contract: [G1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g1)
+// Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+// source-to-final-graph: JS/TS declaration IDs and default call topology across line shifts.
 #[test]
-fn default_import_declaration_ids_and_call_topology_survive_line_shifts() {
+fn g1_default_import_declaration_ids_and_call_topology_survive_line_shifts() {
     for extension in ["js", "ts"] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();

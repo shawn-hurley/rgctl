@@ -334,9 +334,17 @@ impl CallContracts {
                 })
             };
             let selected_type = typed.and_then(|ty| self.types.get(ty.trim()).copied().flatten());
+            let named_class = self.types.get(receiver).copied().flatten();
+            let class_binding = named_class.is_some_and(|i| {
+                binding.is_some_and(|b| {
+                    symbols[i].start_byte == Some(b.declaration.0 as u32)
+                        && symbols[i].end_byte == Some(b.declaration.1 as u32)
+                        && symbols[i].symbol_type == SymbolType::Class
+                })
+            });
             let (owner, static_member) = if let Some(owner) = selected_type {
                 (Some(owner), false)
-            } else if object.kind() == "identifier" && binding.is_none() {
+            } else if object.kind() == "identifier" && (binding.is_none() || class_binding) {
                 (self.types.get(receiver).copied().flatten(), true)
             } else if object.kind() == "this" {
                 (

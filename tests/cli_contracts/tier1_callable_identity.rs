@@ -1025,8 +1025,12 @@ fn fields_only_discovery_upgrades_warm_snapshots_and_survives_incremental_update
     assert!(!rgctl_analysis::CfgPdgArchive::default_path(repo).exists());
 }
 
+// Contract: [C9](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c9)
+// Contract: [G3](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g3)
+// source-to-final-graph: JavaScript bound-method field call selects the method, never the field;
+// not general bind argument flow.
 #[test]
-fn bound_method_field_keeps_call_edges_on_the_callable() {
+fn c9_bound_method_field_keeps_call_edges_on_the_callable() {
     let source = "class Box { constructor(){ this.value = this.value.bind(this); } value(){return 1;} run(){this.value();} }";
     let (nodes, edges) = graph_with_members("box.js", source, true);
     let method = nodes
@@ -1056,8 +1060,13 @@ fn bound_method_field_keeps_call_edges_on_the_callable() {
     );
 }
 
+// Contract: [G7](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g7)
+// Contract: [C9](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c9)
+// Contract: [G3](../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g3)
+// source-to-final-graph: JavaScript CLI field materialization and incremental bound-method
+// targets.
 #[test]
-fn incremental_bound_method_calls_never_target_fields() {
+fn g7_incremental_bound_method_calls_never_target_fields() {
     let dir = tempfile::tempdir().unwrap();
     let source = "class Box { constructor(){ this.value = this.value.bind(this); } value(){return 1;} run(){this.value();} }";
     let file = dir.path().join("box.js");

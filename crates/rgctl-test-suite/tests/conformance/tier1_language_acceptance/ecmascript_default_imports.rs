@@ -414,8 +414,11 @@ macro_rules! defaults {
     ($module:ident, $ext:literal) => {
         mod $module {
             use super::*;
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // Contract: [M3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m3)
+            // source-to-final-graph: named default function with alias and decoys.
             #[test]
-            fn named_function() {
+            fn m2_named_function() {
                 direct_default(
                     $ext,
                     "export default function original() { return 7; }",
@@ -423,8 +426,11 @@ macro_rules! defaults {
                     "selected",
                 );
             }
+            // Contract: [M3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m3)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: anonymous default function selected by its source body.
             #[test]
-            fn anonymous_function() {
+            fn m3_anonymous_function() {
                 direct_default(
                     $ext,
                     "export default function () { return 7; }",
@@ -432,12 +438,19 @@ macro_rules! defaults {
                     "selected",
                 );
             }
+            // Contract: [M3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m3)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: anonymous default arrow selected by source identity.
             #[test]
-            fn arrow_function() {
+            fn m3_arrow_function() {
                 direct_default($ext, "export default () => 7;", "=> 7", "selected");
             }
+            // Contract: [M4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m4)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: default expression selecting a local callable; no live-update
+            // claim.
             #[test]
-            fn identifier_export() {
+            fn m4_identifier_export() {
                 direct_default(
                     $ext,
                     "function original() { return 7; } export default original;",
@@ -445,8 +458,11 @@ macro_rules! defaults {
                     "selected",
                 );
             }
+            // Contract: [M4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m4)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: local export alias named default.
             #[test]
-            fn local_named_export_as_default() {
+            fn m4_local_named_export_as_default() {
                 direct_default(
                     $ext,
                     "function original() { return 7; } export {original as default};",
@@ -454,12 +470,18 @@ macro_rules! defaults {
                     "selected",
                 );
             }
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: present module without default does not fall back to named
+            // export.
             #[test]
-            fn present_module_without_default_does_not_capture_named_export() {
+            fn m2_present_module_without_default_does_not_capture_named_export() {
                 present_without_default($ext);
             }
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+            // source-to-final-graph: named import of export named default.
             #[test]
-            fn named_default_specifier() {
+            fn m2_named_default_specifier() {
                 direct_default(
                     $ext,
                     "export default function original() { return 7; }",
@@ -467,12 +489,18 @@ macro_rules! defaults {
                     "{default as selected}",
                 );
             }
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // Contract: [M1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m1)
+            // source-to-final-graph: mixed default/named clause selects each actual binding.
             #[test]
-            fn mixed_named_and_default() {
+            fn m2_mixed_named_and_default() {
                 mixed_imports($ext);
             }
+            // Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: named export forwarded as default.
             #[test]
-            fn named_to_default_barrel() {
+            fn m5_named_to_default_barrel() {
                 barrel(
                     $ext,
                     "export function original() {}",
@@ -480,8 +508,11 @@ macro_rules! defaults {
                     "selected",
                 );
             }
+            // Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: default export forwarded under a named alias.
             #[test]
-            fn default_to_named_barrel() {
+            fn m5_default_to_named_barrel() {
                 barrel(
                     $ext,
                     "export default function original() {}",
@@ -489,8 +520,11 @@ macro_rules! defaults {
                     "{alias as selected}",
                 );
             }
+            // Contract: [M5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m5)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: default forwarded through a barrel.
             #[test]
-            fn default_to_default_barrel() {
+            fn m5_default_to_default_barrel() {
                 barrel(
                     $ext,
                     "export default function original() {}",
@@ -498,20 +532,31 @@ macro_rules! defaults {
                     "selected",
                 );
             }
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: missing default retains import Uses without decoy calls.
             #[test]
-            fn missing_default_never_captures_decoys() {
+            fn m2_missing_default_never_captures_decoys() {
                 unresolved($ext, false);
             }
+            // Contract: [M6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m6)
+            // source-to-final-graph: star export does not supply default.
             #[test]
-            fn star_export_does_not_forward_default() {
+            fn m6_star_export_does_not_forward_default() {
                 unresolved($ext, true);
             }
+            // Contract: [B6](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#b6)
+            // Contract: [M2](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m2)
+            // source-to-final-graph: parameter hides default alias only in its function.
             #[test]
-            fn parameter_shadowing_and_restoration() {
+            fn b6_parameter_shadowing_and_restoration() {
                 shadowing($ext);
             }
+            // Contract: [M3](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#m3)
+            // Contract: [O7](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o7)
+            // source-to-final-graph: default class construction and method target retain class
+            // identity.
             #[test]
-            fn named_class_default_identity() {
+            fn m3_named_class_default_identity() {
                 default_class($ext);
             }
         }
@@ -520,8 +565,10 @@ macro_rules! defaults {
 defaults!(javascript, "js");
 defaults!(typescript, "ts");
 
+// Contract: [TS1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts1)
+// source-to-final-graph: type-only default binding cannot execute its class.
 #[test]
-fn typescript_type_only_default_import_is_not_executed() {
+fn ts1_typescript_type_only_default_import_is_not_executed() {
     let source =
         "import type Selected from './target.ts'; function run(value: Selected) { return value; }";
     let built = graph_with_facts(&[

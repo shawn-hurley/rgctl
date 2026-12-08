@@ -621,7 +621,7 @@ impl TypeScriptPlugin {
                 "type_identifier" => {
                     name = Some(child.utf8_text(source)?.to_string());
                 }
-                "object_type" => {
+                "object_type" | "interface_body" => {
                     fields = self.extract_interface_properties(child, source)?;
                 }
                 _ => {}
@@ -1120,8 +1120,13 @@ impl TypeScriptPlugin {
         let call_file_index = CallFileIndex::new(file_path, symbols);
         let mut stack = vec![(root, 0usize)];
         let mut import_call_sites = Vec::new();
+        let mut array_prototype_exposed = false;
 
         while let Some((node, depth)) = stack.pop() {
+            array_prototype_exposed |=
+                rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
+                    node, source,
+                );
             lexical_targets.observe(node, source);
             if depth > MAX_DEPTH {
                 continue;
@@ -1159,8 +1164,24 @@ impl TypeScriptPlugin {
         let values = lexical_targets.value_visibility();
         lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+            symbols,
+            rgctl_plugin_helpers::qualified_names::file_module(file_path),
+            array_prototype_exposed,
+        );
+        let mut standard_callbacks = Vec::new();
+        let receivers = rgctl_plugin_helpers::ecmascript_receivers::ReceiverTargets::new(
+            root, source, symbols, &values,
+        );
         let namespace_calls = crate::semantics::NamespaceCalls::new(symbols);
         for (node, range) in import_call_sites {
+            if node
+                .child_by_field_name("function")
+                .and_then(|member| member.child_by_field_name("object"))
+                .is_some_and(|object| object.kind() == "identifier")
+            {
+                receivers.annotate(node, source, &values, &mut relations[range.clone()]);
+            }
             namespace_calls.annotate(node, source, &values, &mut relations[range.clone()]);
             crate::semantics::annotate_import_call(
                 node,
@@ -1169,8 +1190,23 @@ impl TypeScriptPlugin {
                 &values,
                 &mut relations[range.clone()],
             );
-            contracts.annotate(node, source, symbols, &values, &mut relations[range]);
+            contracts.annotate(
+                node,
+                source,
+                symbols,
+                &values,
+                &mut relations[range.clone()],
+            );
+            standard_calls.annotate(
+                node,
+                source,
+                &values,
+                &import_index,
+                &mut relations[range],
+                &mut standard_callbacks,
+            );
         }
+        relations.extend(standard_callbacks);
     }
 
     fn infer_ts_call_hints(

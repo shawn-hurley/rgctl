@@ -447,8 +447,10 @@ impl IncrementalUpdater {
         let extractor = Extractor::new(Arc::clone(&self.registry))
             .with_repo_root(repo_root)
             .with_facts_cache(Arc::clone(&facts));
-        let extract_paths =
-            self.expand_extract_paths_with_col(repo_root, &base, &changes, &extractor)?;
+        let ExtractionContext {
+            paths: extract_paths,
+            shared_profiles,
+        } = self.expand_extract_paths_with_col(repo_root, &base, &changes, &extractor)?;
         let paths_to_update: Vec<PathBuf> = extract_paths
             .iter()
             .map(|rel| resolve_path(repo_root, rel))
@@ -482,6 +484,7 @@ impl IncrementalUpdater {
             &base,
             &extract_paths,
             &changes.deleted,
+            &shared_profiles,
             new_nodes,
             new_edges,
         );
@@ -663,8 +666,10 @@ impl IncrementalUpdater {
         let extractor = Extractor::new(Arc::clone(&self.registry))
             .with_repo_root(repo_root)
             .with_facts_cache(Arc::clone(&facts));
-        let extract_paths =
-            self.expand_extract_paths_with_col(repo_root, &base, &changes, &extractor)?;
+        let ExtractionContext {
+            paths: extract_paths,
+            shared_profiles,
+        } = self.expand_extract_paths_with_col(repo_root, &base, &changes, &extractor)?;
 
         if let Some(files) = all_files
             && should_fallback_to_full_rebuild(extract_paths.len(), files.len())
@@ -726,6 +731,7 @@ impl IncrementalUpdater {
             &base,
             &extract_paths,
             &changes.deleted,
+            &shared_profiles,
             new_nodes,
             new_edges,
         );
@@ -824,7 +830,7 @@ impl IncrementalUpdater {
         let extractor = Extractor::new(Arc::clone(&self.registry))
             .with_repo_root(repo_root)
             .with_facts_cache(Arc::clone(&facts));
-        let (context_paths, mut preserved_incoming) = source_import_context_paths_in_memory(
+        let (context, mut preserved_incoming) = source_import_context_paths_in_memory(
             repo_root,
             graph,
             &changes,
@@ -832,9 +838,15 @@ impl IncrementalUpdater {
             self.config.thread_count,
         )?;
         let mut extract_paths = changes.extract_paths();
-        extract_paths.extend(context_paths);
+        extract_paths.extend(context.paths);
         extract_paths.sort();
         extract_paths.dedup();
+
+        // Shared API edges are a union of source contributions. Their contributor
+        // closure has been selected above, so replace the catalog group atomically.
+        for profile in &context.shared_profiles {
+            result.nodes_removed += graph.backend_mut().remove_nodes_for_file(profile)?;
+        }
 
         for rel in &changes.deleted {
             let removed = graph.backend_mut().remove_nodes_for_file(rel)?;
@@ -934,7 +946,7 @@ impl IncrementalUpdater {
         col: &ColumnarGraphMmap,
         changes: &ChangeSet,
         extractor: &Extractor,
-    ) -> Result<Vec<String>> {
+    ) -> Result<ExtractionContext> {
         let mut paths = changes.extract_paths();
         let cascaded = if self.config.cascade_depth == 0 {
             Vec::new()
@@ -956,17 +968,21 @@ impl IncrementalUpdater {
                 }
             }
         }
-        paths.extend(source_import_context_paths(
+        let mut seeds = paths.clone();
+        seeds.extend(changes.invalidation_paths());
+        let mut context = source_import_context_paths(
             repo_root,
             col,
-            &paths,
+            &seeds,
             &removed_go_paths(changes),
             extractor,
             self.config.thread_count,
-        )?);
+        )?;
+        paths.append(&mut context.paths);
         paths.sort();
         paths.dedup();
-        Ok(paths)
+        context.paths = paths;
+        Ok(context)
     }
 
     /// Resolve cross-file relations for the legacy in-memory backend using already-extracted `tails`.
@@ -1039,8 +1055,18 @@ fn open_columnar_mmap(path: &Path) -> Result<ColumnarGraphMmap> {
     ColumnarGraphMmap::open(mmap)
 }
 
-/// File-level import context shared by mmap and legacy in-memory updates.
-/// Ownership is normalized lexically; only reached files touch the filesystem.
+/// The sources and shared catalog groups that must be replaced together.
+#[derive(Default)]
+struct ExtractionContext {
+    paths: Vec<String>,
+    shared_profiles: Vec<String>,
+}
+
+/// File-level import and shared-call context for mmap and in-memory updates.
+/// Ownership is normalized lexically; only reached source files touch the filesystem.
+/// Shared standard Calls are contributed by invocation sites, not by the callback
+/// declaration. Re-extract their connected contributors before replacing a catalog
+/// profile, preserving the union without assigning it to an arbitrary source file.
 struct ImportContextFiles {
     root: PathBuf,
     logical_root: PathBuf,
@@ -1048,6 +1074,7 @@ struct ImportContextFiles {
     by_path: FxHashMap<String, usize>,
     by_raw: FxHashMap<String, Option<usize>>,
     dependencies: Vec<FxHashSet<usize>>,
+    shared: Vec<bool>,
 }
 
 impl ImportContextFiles {
@@ -1061,6 +1088,7 @@ impl ImportContextFiles {
             by_path: FxHashMap::default(),
             by_raw: FxHashMap::default(),
             dependencies: Vec::new(),
+            shared: Vec::new(),
         }
     }
 
@@ -1101,6 +1129,8 @@ impl ImportContextFiles {
             self.by_path.insert(key.clone(), file);
             self.files.push(key);
             self.dependencies.push(FxHashSet::default());
+            self.shared
+                .push(raw == rgctl_plugin_api::StandardCallable::EcmaArrayMap.profile());
             file
         });
         self.by_raw.insert(raw.to_owned(), file);
@@ -1115,7 +1145,16 @@ impl ImportContextFiles {
         }
     }
 
-    fn reachable_paths(&self, seeds: &[String], removed_go: &[&str]) -> Vec<String> {
+    fn link_shared_call(&mut self, source: Option<usize>, target: Option<usize>) {
+        if let (Some(source), Some(target)) = (source, target)
+            && (self.shared[source] || self.shared[target])
+        {
+            self.link(Some(source), Some(target));
+            self.link(Some(target), Some(source));
+        }
+    }
+
+    fn reachable_paths(&self, seeds: &[String], removed_go: &[&str]) -> ExtractionContext {
         let file_id = |path: &str| {
             self.relative_key(path)
                 .and_then(|key| self.by_path.get(&key).copied())
@@ -1127,9 +1166,16 @@ impl ImportContextFiles {
             pending.extend(&self.dependencies[file]);
         }
         let mut visited = vec![false; self.files.len()];
-        let mut paths = Vec::new();
+        let mut selected = ExtractionContext::default();
         while let Some(file) = pending.pop() {
             if std::mem::replace(&mut visited[file], true) {
+                continue;
+            }
+            // Deleted sources and virtual catalog profiles still connect live
+            // contributors. Traverse their graph dependencies without opening them.
+            pending.extend(self.dependencies[file].iter().copied());
+            if self.shared[file] {
+                selected.shared_profiles.push(self.files[file].clone());
                 continue;
             }
             let Ok(physical) = self.root.join(&self.files[file]).canonicalize() else {
@@ -1138,13 +1184,13 @@ impl ImportContextFiles {
             if !physical.starts_with(&self.root) || !physical.is_file() {
                 continue;
             }
-            paths.push(self.files[file].clone());
-            pending.extend(self.dependencies[file].iter().copied());
+            selected.paths.push(self.files[file].clone());
         }
         // Newly resolvable imports have no prior proven dependency; never guess
         // their ownership from unrelated declaration basenames.
-        paths.sort();
-        paths
+        selected.paths.sort();
+        selected.shared_profiles.sort();
+        selected
     }
 }
 
@@ -1335,18 +1381,24 @@ fn source_import_context_paths(
     removed_go: &[&str],
     extractor: &Extractor,
     thread_count: Option<usize>,
-) -> Result<Vec<String>> {
+) -> Result<ExtractionContext> {
     if seeds.is_empty() && removed_go.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ExtractionContext::default());
     }
     let mut context = ImportContextFiles::new(repo_root);
     let mut go = (!removed_go.is_empty() || seeds.iter().any(|s| s.ends_with(".go")))
         .then(GoContext::default);
+    let profile = rgctl_plugin_api::StandardCallable::EcmaArrayMap.profile();
+    let mut shared = false;
     if go.is_none()
         && let Some(csr) = base.csr()
     {
         let mut imports_by_file: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
         for row in 0..base.node_count() {
+            if base.node_file_path_str(row)? == Some(profile) {
+                shared = true;
+                break;
+            }
             if base.node_type_at(row)? != NodeType::Import {
                 continue;
             }
@@ -1359,44 +1411,50 @@ fn source_import_context_paths(
                     .push(row as u32);
             }
         }
-        let mut pending: Vec<usize> = seeds
-            .iter()
-            .filter_map(|seed| {
-                context
-                    .relative_key(seed)
-                    .and_then(|key| context.by_path.get(&key).copied())
-            })
-            .collect();
-        let mut visited: FxHashSet<usize> = FxHashSet::default();
-        let mut paths = Vec::new();
-        const MAX_CONTEXT_FILES: usize = 65_536;
-        while let Some(file_idx) = pending.pop() {
-            if paths.len() >= MAX_CONTEXT_FILES || !visited.insert(file_idx) {
-                continue;
-            }
-            let Ok(physical) = context.root.join(&context.files[file_idx]).canonicalize() else {
-                continue;
-            };
-            if !physical.starts_with(&context.root) || !physical.is_file() {
-                continue;
-            }
-            paths.push(context.files[file_idx].clone());
-            if let Some(import_rows) = imports_by_file.get(&file_idx) {
-                for &row in import_rows {
-                    for &to_row in csr.out_neighbors_of_type(row, EdgeType::Uses) {
-                        if let Some(raw) = base.node_file_path_str(to_row as usize)?
-                            && let Some(target_idx) = context.intern(raw)
-                            && target_idx != file_idx
-                            && !visited.contains(&target_idx)
-                        {
-                            pending.push(target_idx);
+        if !shared {
+            let mut pending: Vec<usize> = seeds
+                .iter()
+                .filter_map(|seed| {
+                    context
+                        .relative_key(seed)
+                        .and_then(|key| context.by_path.get(&key).copied())
+                })
+                .collect();
+            let mut visited: FxHashSet<usize> = FxHashSet::default();
+            let mut paths = Vec::new();
+            const MAX_CONTEXT_FILES: usize = 65_536;
+            while let Some(file_idx) = pending.pop() {
+                if paths.len() >= MAX_CONTEXT_FILES || !visited.insert(file_idx) {
+                    continue;
+                }
+                let Ok(physical) = context.root.join(&context.files[file_idx]).canonicalize()
+                else {
+                    continue;
+                };
+                if !physical.starts_with(&context.root) || !physical.is_file() {
+                    continue;
+                }
+                paths.push(context.files[file_idx].clone());
+                if let Some(import_rows) = imports_by_file.get(&file_idx) {
+                    for &row in import_rows {
+                        for &to_row in csr.out_neighbors_of_type(row, EdgeType::Uses) {
+                            if let Some(raw) = base.node_file_path_str(to_row as usize)?
+                                && let Some(target_idx) = context.intern(raw)
+                                && target_idx != file_idx
+                                && !visited.contains(&target_idx)
+                            {
+                                pending.push(target_idx);
+                            }
                         }
                     }
                 }
             }
+            paths.sort();
+            return Ok(ExtractionContext {
+                paths,
+                ..Default::default()
+            });
         }
-        paths.sort();
-        return Ok(paths);
     }
     let mut owners = vec![None; base.node_count()];
     let mut imports = vec![false; base.node_count()];
@@ -1435,6 +1493,7 @@ fn source_import_context_paths(
             }
         }
     }
+    let shared = shared || context.shared.iter().any(|&shared| shared);
     if let Some(csr) = base.csr() {
         for (row, is_import) in imports.into_iter().enumerate() {
             // Changing an embedded type changes its downstream wrappers' method sets.
@@ -1451,6 +1510,11 @@ fn source_import_context_paths(
                     context.link(owners[row], owners[target as usize]);
                 }
             }
+            if shared {
+                for &target in csr.out_neighbors_of_type(row as u32, EdgeType::Calls) {
+                    context.link_shared_call(owners[row], owners[target as usize]);
+                }
+            }
         }
     } else {
         base.for_each_edge_indexed(|from, to, kind| {
@@ -1463,6 +1527,8 @@ fn source_import_context_paths(
             }
             if kind == EdgeType::Uses && imports[from as usize] {
                 context.link(owners[from as usize], owners[to as usize]);
+            } else if shared && kind == EdgeType::Calls {
+                context.link_shared_call(owners[from as usize], owners[to as usize]);
             }
             Ok(())
         })?;
@@ -1480,7 +1546,7 @@ fn source_import_context_paths_in_memory(
     changes: &ChangeSet,
     extractor: &Extractor,
     thread_count: Option<usize>,
-) -> Result<(Vec<String>, Vec<Edge>)> {
+) -> Result<(ExtractionContext, Vec<Edge>)> {
     let mut context = ImportContextFiles::new(repo_root);
     let seeds = changes.extract_paths();
     let removed_go = removed_go_paths(changes);
@@ -1533,14 +1599,21 @@ fn source_import_context_paths_in_memory(
             && let Some(&(source, true)) = owners.get(&edge.from)
         {
             context.link(source, owners.get(&edge.to).and_then(|&(file, _)| file));
+        } else if edge.edge_type == EdgeType::Calls {
+            context.link_shared_call(
+                owners.get(&edge.from).and_then(|&(file, _)| file),
+                owners.get(&edge.to).and_then(|&(file, _)| file),
+            );
         }
     })?;
     if let Some(index) = go {
         index.finish(&mut context, &seeds, extractor, thread_count)?;
     }
-    let paths = context.reachable_paths(&seeds, &removed_go);
-    let selected: FxHashSet<_> = paths
+    let selection = context.reachable_paths(&changes.affected(), &removed_go);
+    let selected: FxHashSet<_> = selection
+        .paths
         .iter()
+        .chain(&selection.shared_profiles)
         .filter_map(|path| context.by_path.get(path).copied())
         .collect();
     let original: FxHashSet<_> = changes
@@ -1569,7 +1642,7 @@ fn source_import_context_paths_in_memory(
             preserved.push(edge.clone());
         }
     })?;
-    Ok((paths, preserved))
+    Ok((selection, preserved))
 }
 
 fn base_uses_foreign_or_relative_paths(base: &ColumnarGraphMmap, repo_prefix: &str) -> bool {
@@ -1602,6 +1675,7 @@ fn build_delta_segment(
     base: &ColumnarGraphMmap,
     extract_paths: &[String],
     deleted_paths: &[String],
+    shared_profiles: &[String],
     new_nodes: Vec<Node>,
     new_edges: Vec<Edge>,
 ) -> DeltaSegment {
@@ -1610,12 +1684,28 @@ fn build_delta_segment(
     let include_root_basenames = base_uses_foreign_or_relative_paths(base, repo_prefix);
 
     let mut delta = DeltaSegment::new();
+    for profile in shared_profiles {
+        delta.invalidate_file(profile);
+    }
     for rel in extract_paths.iter().chain(deleted_paths.iter()) {
         let norm_rel = normalize_path_str(rel);
         let abs = resolve_path(repo_root, &norm_rel);
         delta.invalidate_file(abs.to_string_lossy());
         if norm_rel.contains('/') || include_root_basenames {
             delta.invalidate_file(&norm_rel);
+        }
+    }
+    // A previously unrelated source can start using an existing catalog API.
+    // None of that profile's old contributors was invalidated, so this delta
+    // adds members instead of replacing the union from its untouched callers.
+    for node in &new_nodes {
+        if node.file_path.as_deref()
+            == Some(rgctl_plugin_api::StandardCallable::EcmaArrayMap.profile())
+            && !shared_profiles
+                .iter()
+                .any(|profile| Some(profile.as_str()) == node.file_path.as_deref())
+        {
+            delta.additive_sources.insert(node.id);
         }
     }
     delta.new_nodes = new_nodes;

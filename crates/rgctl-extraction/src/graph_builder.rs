@@ -34,6 +34,8 @@ mod import_identity;
 mod includes;
 #[path = "graph_builder_merge_go.rs"]
 mod merge_go;
+#[path = "graph_builder_standard_library.rs"]
+mod standard_library;
 
 fn is_puppet_class_relation(relation: &Relation) -> bool {
     matches!(
@@ -200,6 +202,7 @@ pub struct GraphBuilder {
     go_embedded_fields: Vec<(Uuid, u32, Box<str>)>,
     go_aliases: Vec<(Uuid, u32, Box<str>)>,
     go_body_offsets: FxHashMap<(u32, u32), GoBodiesAtOffset>,
+    standard_callables: FxHashMap<rgctl_plugin_api::StandardCallable, Uuid>,
     symbol_index: FxHashMap<(u32, Box<str>, NodeType), Uuid>,
     /// First callable `(signature_hash, line_span)` keyed by first node `Uuid`
     /// for non-discriminated `symbol_index` keys (zero duplicate key `String` clones).
@@ -2105,6 +2108,17 @@ impl GraphBuilder {
         scratch: &mut Pass2WorkerScratch,
     ) -> NonInheritancePlan {
         if relation.relation_type == RelationType::Calls {
+            if let Some(call) = relation.standard_call.as_deref()
+                && call.role == rgctl_plugin_api::StandardCallRole::Invocation
+            {
+                return NonInheritancePlan::Standard {
+                    from_id: self.resolve_from_endpoint_readonly(relation, true),
+                    to_id: self.standard_callables.get(&call.callable).copied(),
+                    to_type_hint: None,
+                    to_qualified_hint: None,
+                    signature_call: false,
+                };
+            }
             if relation.import_call.is_some() && !relation.indirect_call {
                 return self.resolve_import_plan(relation);
             }
@@ -2420,6 +2434,10 @@ impl GraphBuilder {
         plan: NonInheritancePlan,
         runtime_stub_qns: &mut FxHashSet<String>,
     ) -> Result<()> {
+        if relation.standard_call.is_some() {
+            self.apply_standard_call(relation, plan);
+            return Ok(());
+        }
         self.record_python_invocation(relation, &plan);
         match self.commit_non_inheritance_callback(relation, plan) {
             NonInheritancePlan::Skip | NonInheritancePlan::PythonCallback { .. } => Ok(()),
@@ -2496,6 +2514,10 @@ impl GraphBuilder {
             self.prepare_dispatch();
             let plan =
                 self.resolve_non_inheritance_relation(relation, &mut Pass2WorkerScratch::default());
+            if relation.standard_call.is_some() {
+                self.apply_standard_call(relation, plan);
+                return Ok(());
+            }
             return match self.commit_non_inheritance_callback(relation, plan) {
                 NonInheritancePlan::Imported {
                     from_id,
