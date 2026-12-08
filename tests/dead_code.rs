@@ -868,7 +868,7 @@ class Driver:
     .unwrap();
     let blocked: std::collections::BTreeSet<_> = records
         .iter()
-        .filter(|record| record.requires_source_binding)
+        .filter(|record| record.binding.requires_source())
         .map(|record| (record.from_qualified_name.as_str(), record.to_name.as_str()))
         .collect();
     assert_eq!(
@@ -976,7 +976,7 @@ def choose(name) -> type[Provider]:
     assert!(blocked.iter().any(|record| {
         record.from_qualified_name == "service.start.run"
             && record.to_name == "send"
-            && record.requires_source_binding
+            && record.binding.requires_source()
     }));
 }
 

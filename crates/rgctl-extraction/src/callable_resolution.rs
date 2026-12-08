@@ -5,7 +5,7 @@ use rgctl_plugin_api::Relation;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use uuid::Uuid;
-pub const SEMANTICS_VERSION: u32 = 43;
+pub const SEMANTICS_VERSION: u32 = 44;
 pub const DIAGNOSTIC_LIMIT: usize = 1024;
 const SEMANTICS_FILE: &str = "extraction_semantics.json";
 pub fn semantics_current(root: &Path) -> bool {

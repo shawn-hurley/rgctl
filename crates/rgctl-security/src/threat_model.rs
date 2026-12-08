@@ -411,7 +411,7 @@ fn clean_symbol_token(raw: &str) -> &str {
 }
 
 fn parked_callee_candidates(rec: &ParkedRelationRecord) -> Vec<String> {
-    if rec.requires_source_binding {
+    if rec.binding.requires_source() {
         return Vec::new();
     }
     let base = clean_symbol_token(&rec.to_name);

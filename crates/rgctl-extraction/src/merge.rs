@@ -327,7 +327,7 @@ impl CrossRepoExportIndex {
     }
 
     fn resolve_parked(&self, rec: &ParkedRelationRecord, src_repo: usize) -> ResolveOutcome {
-        if rec.requires_source_binding {
+        if rec.binding.requires_source() {
             return ResolveOutcome::Unresolved;
         }
         // Tier 1 — exact cross-repo qualified hint.
@@ -717,7 +717,7 @@ mod tests {
             &["caller".into(), "library".into()],
         );
         let mut record = ParkedRelationRecord {
-            requires_source_binding: false,
+            binding: rgctl_plugin_api::DeferredBinding::Hints,
             from_node_id: Uuid::new_v4(),
             from_qualified_name: "caller".into(),
             from_file: "main.cs".into(),
@@ -862,7 +862,7 @@ mod tests {
 
         let parked = vec![
             ParkedRelationRecord {
-                requires_source_binding: false,
+                binding: rgctl_plugin_api::DeferredBinding::Hints,
                 from_node_id: from_id_orig,
                 from_qualified_name: "checkout".into(),
                 from_file: "src/checkout.ts".into(),
@@ -875,7 +875,7 @@ mod tests {
                 stub_node_id: Some(stub_id),
             },
             ParkedRelationRecord {
-                requires_source_binding: false,
+                binding: rgctl_plugin_api::DeferredBinding::Hints,
                 from_node_id: from_id_orig,
                 from_qualified_name: "checkout".into(),
                 from_file: "src/checkout.ts".into(),
@@ -888,7 +888,7 @@ mod tests {
                 stub_node_id: None,
             },
             ParkedRelationRecord {
-                requires_source_binding: false,
+                binding: rgctl_plugin_api::DeferredBinding::Hints,
                 from_node_id: from_id_orig,
                 from_qualified_name: "checkout".into(),
                 from_file: "src/checkout.ts".into(),

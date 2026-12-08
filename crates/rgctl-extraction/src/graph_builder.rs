@@ -275,6 +275,7 @@ pub struct GraphBuilder {
     dispatch_ready: bool,
     callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
     signature_matchers: FxHashMap<u32, rgctl_plugin_api::SignatureMatcher>,
+    deferred_binding_policies: FxHashMap<u32, rgctl_plugin_api::DeferredBindingPolicy>,
     /// Shared dispatch contracts, available even when graph nodes spill to disk.
     method_identities: FxHashMap<Uuid, String>,
     /// Type members cannot be selected as free functions by lexical fallback.
@@ -377,6 +378,15 @@ impl GraphBuilder {
         self.callable_identities.reserve(est_symbols / 4);
     }
 
+    pub(crate) fn register_deferred_binding_policy(
+        &mut self,
+        file: &str,
+        policy: rgctl_plugin_api::DeferredBindingPolicy,
+    ) {
+        let file = self.intern_file(file);
+        self.deferred_binding_policies.insert(file, policy);
+    }
+
     pub(crate) fn register_file_namespace(
         &mut self,
         file: &str,
@@ -400,6 +410,18 @@ impl GraphBuilder {
     /// When true, materialize `Symbol.fields` as `Variable` graph nodes (CPG / `--with-cfg`).
     pub fn set_materialize_fields(&mut self, materialize: bool) {
         self.materialize_fields = materialize;
+    }
+
+    fn deferred_binding_for(
+        &self,
+        relation: &Relation,
+        imported_package: bool,
+    ) -> rgctl_plugin_api::DeferredBinding {
+        self.lookup_file_id(&relation.location.file)
+            .and_then(|id| self.deferred_binding_policies.get(&id))
+            .map_or(rgctl_plugin_api::DeferredBinding::Hints, |policy| {
+                policy.relation(relation, imported_package)
+            })
     }
 
     /// Whether field members are emitted as graph nodes.
@@ -2757,9 +2779,7 @@ impl GraphBuilder {
             .clone()
             .or_else(|| relation.to_qualified_hint.clone());
         let open_dispatch = relation.python_class_bound.is_some() && to_id.is_some();
-        let needs_source_binding = relation.python_forwards_formal
-            || relation.python_imported_class.is_some()
-            || relation.python_class_bound.is_some();
+        let needs_source_binding = self.deferred_binding_for(relation, false).requires_source();
         let call_parkable = match relation.call_binding {
             rgctl_plugin_api::CallBinding::Named => true,
             rgctl_plugin_api::CallBinding::Receiver | rgctl_plugin_api::CallBinding::Qualified => {
@@ -3198,10 +3218,9 @@ impl GraphBuilder {
             })
             .or(to_qualified_hint);
 
+        let binding = self.deferred_binding_for(relation, import_module_hint.is_some());
         self.parked_relations.push(ParkedRelationRecord {
-            requires_source_binding: relation.python_forwards_formal
-                || relation.python_imported_class.is_some()
-                || relation.python_class_bound.is_some(),
+            binding,
             from_node_id: from_id,
             from_qualified_name: relation.from.clone(),
             from_file: file_path.clone(),

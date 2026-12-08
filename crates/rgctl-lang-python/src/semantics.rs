@@ -763,3 +763,10 @@ pub(crate) fn forwards_formal(
                 && binding.parameter
         })
 }
+
+/// These calls carry source facts that name-based snapshot merging cannot replay.
+pub(crate) fn requires_source_binding(relation: &rgctl_plugin_api::Relation) -> bool {
+    relation.python_forwards_formal
+        || relation.python_imported_class.is_some()
+        || relation.python_class_bound.is_some()
+}

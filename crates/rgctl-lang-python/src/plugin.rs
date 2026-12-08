@@ -732,6 +732,13 @@ impl LanguagePlugin for PythonPlugin {
     fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
         Some(&crate::semantics::SEMANTICS)
     }
+
+    fn deferred_binding_policy(&self) -> Option<rgctl_plugin_api::DeferredBindingPolicy> {
+        Some(rgctl_plugin_api::DeferredBindingPolicy::RequireSourceWhen(
+            crate::semantics::requires_source_binding,
+        ))
+    }
+
     fn language_id(&self) -> &str {
         "python"
     }
