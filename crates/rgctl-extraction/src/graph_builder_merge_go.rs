@@ -53,6 +53,7 @@ impl GraphBuilder {
                 .dispatch_policies
                 .insert(file, DispatchPolicy::GoPromotion);
             if let Some(package) = node.get_property("go_package") {
+                builder.register_package_namespace(path, package);
                 builder.register_file_namespace(path, package.into());
             }
             // A saved GOPATH selection refers to the directory at discovery,

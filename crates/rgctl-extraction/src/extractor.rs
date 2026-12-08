@@ -210,6 +210,8 @@ pub struct FileExtraction {
     pub dispatch_policy: Option<rgctl_plugin_api::DispatchPolicy>,
     /// Language signature matcher captured on the extract worker.
     pub signature_matcher: Option<rgctl_plugin_api::SignatureMatcher>,
+    /// Binding policy captured on the extract worker for source-free merges.
+    pub deferred_binding_policy: Option<rgctl_plugin_api::DeferredBindingPolicy>,
     /// File-level module namespace for relative import targets (avoids symbol smuggling).
     pub file_namespace: Option<Box<str>>,
 }
@@ -473,6 +475,7 @@ impl Extractor {
                 green_cst,
                 dispatch_policy,
                 signature_matcher,
+                deferred_binding_policy: plugin.deferred_binding_policy(),
                 file_namespace,
             });
         }
@@ -497,6 +500,7 @@ impl Extractor {
                 green_cst: None,
                 dispatch_policy: None,
                 signature_matcher: None,
+                deferred_binding_policy: None,
                 file_namespace: None,
             });
         }
@@ -518,6 +522,7 @@ impl Extractor {
                 green_cst: None,
                 dispatch_policy: None,
                 signature_matcher: None,
+                deferred_binding_policy: None,
                 file_namespace: None,
             });
         }
@@ -602,6 +607,9 @@ impl Extractor {
         }
         if let Some(matcher) = extraction.signature_matcher {
             builder.register_signature_matcher(&path_lossy, matcher);
+        }
+        if let Some(policy) = extraction.deferred_binding_policy {
+            builder.register_deferred_binding_policy(&path_lossy, policy);
         }
         if let Some(namespace) = extraction.file_namespace.take() {
             builder.register_file_namespace(&path_lossy, namespace);

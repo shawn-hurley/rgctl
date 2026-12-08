@@ -280,6 +280,7 @@ pub struct GraphBuilder {
     dispatch_ready: bool,
     callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
     signature_matchers: FxHashMap<u32, rgctl_plugin_api::SignatureMatcher>,
+    deferred_binding_policies: FxHashMap<u32, rgctl_plugin_api::DeferredBindingPolicy>,
     /// Shared dispatch contracts, available even when graph nodes spill to disk.
     method_identities: FxHashMap<Uuid, String>,
     /// Type members cannot be selected as free functions by lexical fallback.
@@ -375,12 +376,23 @@ impl GraphBuilder {
         self.callable_identities.reserve(est_symbols / 4);
     }
 
+    pub(crate) fn register_deferred_binding_policy(
+        &mut self,
+        file: &str,
+        policy: rgctl_plugin_api::DeferredBindingPolicy,
+    ) {
+        let file = self.intern_file(file);
+        self.deferred_binding_policies.insert(file, policy);
+    }
+
     pub(crate) fn register_file_namespace(&mut self, file: &str, namespace: Box<str>) {
         let file_id = self.intern_file(file);
-        if file.ends_with(".go")
-            && let Some(dir) = Path::new(file).parent()
+        if self
+            .deferred_binding_policies
+            .get(&file_id)
+            .is_some_and(|policy| policy.declared_packages())
         {
-            self.register_go_import_package(&format!("{}/", dir.display()), &namespace);
+            self.register_package_namespace(file, &namespace);
         }
         self.import_file_modules.entry(file_id).or_insert(namespace);
     }
@@ -388,6 +400,24 @@ impl GraphBuilder {
     /// When true, materialize `Symbol.fields` as `Variable` graph nodes (CPG / `--with-cfg`).
     pub fn set_materialize_fields(&mut self, materialize: bool) {
         self.materialize_fields = materialize;
+    }
+
+    fn register_package_namespace(&mut self, file: &str, namespace: &str) {
+        if let Some(dir) = Path::new(file).parent() {
+            self.register_go_import_package(&format!("{}/", dir.display()), namespace);
+        }
+    }
+
+    fn deferred_binding_for(
+        &self,
+        relation: &Relation,
+        imported_package: bool,
+    ) -> rgctl_plugin_api::DeferredBinding {
+        self.lookup_file_id(&relation.location.file)
+            .and_then(|id| self.deferred_binding_policies.get(&id))
+            .map_or(rgctl_plugin_api::DeferredBinding::Hints, |policy| {
+                policy.relation(relation, imported_package)
+            })
     }
 
     /// Whether field members are emitted as graph nodes.
@@ -3272,7 +3302,9 @@ impl GraphBuilder {
             })
             .or(to_qualified_hint);
 
+        let binding = self.deferred_binding_for(relation, import_module_hint.is_some());
         self.parked_relations.push(ParkedRelationRecord {
+            binding,
             from_node_id: from_id,
             from_qualified_name: relation.from.clone(),
             from_file: file_path.clone(),

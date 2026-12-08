@@ -25,7 +25,10 @@ pub use parser_pool::{
     parse_with_pool, set_capture_last_tree, take_last_parsed_tree, with_thread_local_parser,
 };
 pub use scope_stack::{ScopeComplexity, ScopeFrame, ScopeKind, ScopeStack};
-pub use semantics::{BindingObserver, CallNamespace, LanguageSemantics, no_additional_bindings};
+pub use semantics::{
+    BindingObserver, CallNamespace, DeferredBinding, DeferredBindingPolicy, LanguageSemantics,
+    no_additional_bindings,
+};
 pub use signature::*;
 pub use single_pass::{
     COMPLEXITY_META_KEY, SinglePassCtx, ast_coverage_track_enabled, attach_complexity,
@@ -1065,6 +1068,11 @@ pub trait LanguagePlugin: Send + Sync {
 
     /// Executable language-owned ownership and binding rules.
     fn semantics(&self) -> Option<&'static LanguageSemantics> {
+        None
+    }
+
+    /// Language-owned rules for authoritative bindings in source-free snapshots.
+    fn deferred_binding_policy(&self) -> Option<DeferredBindingPolicy> {
         None
     }
 

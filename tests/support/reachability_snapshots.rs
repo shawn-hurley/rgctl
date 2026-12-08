@@ -268,6 +268,7 @@ fn merge_keeps_colliding_parked_callers_and_nested_source_paths_distinct() {
         let stub =
             body("pending", "<external>").with_property("is_external_stub".into(), "true".into());
         let call = ParkedRelationRecord {
+            binding: rgctl_plugin_api::DeferredBinding::Hints,
             from_node_id: caller.id,
             from_qualified_name: "Entry".into(),
             from_file: "src.go".into(),

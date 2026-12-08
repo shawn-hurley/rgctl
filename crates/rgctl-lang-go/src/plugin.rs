@@ -1115,6 +1115,13 @@ impl LanguagePlugin for GoPlugin {
     fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
         Some(&crate::semantics::SEMANTICS)
     }
+
+    fn deferred_binding_policy(&self) -> Option<rgctl_plugin_api::DeferredBindingPolicy> {
+        Some(rgctl_plugin_api::DeferredBindingPolicy::DeclaredPackages {
+            is_exported: |member| member.starts_with(char::is_uppercase),
+        })
+    }
+
     fn language_id(&self) -> &str {
         "go"
     }
