@@ -4,6 +4,95 @@ use rgctl_graph::schema::{EdgeType, NodeType};
 use rgctl_plugin_api::{RelationType, SymbolType, containing_function};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
+#[test]
+fn python_callback_invocation_uses_the_exact_cfg_call_site() {
+    use rgctl_analysis::{cfg_builder::ParsedSourceFile, operands::ExpressionKind};
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let source = r#"import relay
+from functools import partial as bind
+
+class Driver:
+    def start(self):
+        relay.run("café"); relay.run(bind(self.step, 2))
+
+    async def step(self, value):
+        return value
+"#
+    .as_bytes();
+    let registry = Arc::new(rgctl_languages::default_registry());
+    let extractor = Extractor::new(registry).with_repo_root(root);
+    let driver = extractor
+        .extract_file_with_source(&root.join("driver.py"), source.to_vec())
+        .unwrap();
+    let relay = extractor
+        .extract_file_with_source(
+            &root.join("relay.py"),
+            b"def run(callback): return callback\n".to_vec(),
+        )
+        .unwrap();
+    let mut builder = GraphBuilder::new();
+    builder.collect_python_invocations();
+    extractor
+        .populate_graph(&[driver, relay], &mut builder)
+        .unwrap();
+    let invocations = builder.take_python_invocations();
+    let (nodes, _) = builder.into_graph();
+    let function = |name| {
+        nodes
+            .iter()
+            .find(|node| node.node_type == NodeType::Function && node.name == name)
+            .unwrap()
+    };
+    let start = function("start");
+    let run = function("run");
+    let step = function("step");
+    let parsed = ParsedSourceFile::parse("python", source).unwrap();
+    let cfg = parsed
+        .build_cfg_for_byte_range(
+            "python",
+            source,
+            &start.name,
+            start.start_byte.unwrap() as usize,
+            start.end_byte.unwrap() as usize,
+        )
+        .unwrap();
+    let mut observed = Vec::new();
+    for fact in invocations
+        .iter()
+        .filter(|fact| fact.caller == start.id && fact.callee == run.id)
+    {
+        let line_start = std::iter::once(0)
+            .chain(
+                source
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, &byte)| (byte == b'\n').then_some(at + 1)),
+            )
+            .nth(fact.line - 1)
+            .unwrap();
+        let span_start = line_start + fact.column;
+        let mut calls = cfg
+            .operands
+            .calls
+            .iter()
+            .filter(|call| call.span.start as usize == span_start);
+        let call = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        let actual = call.arguments.slice(&cfg.operands.arguments).unwrap()[0].value;
+        observed.push((
+            matches!(
+                cfg.operands.expressions[actual.0 as usize].kind,
+                ExpressionKind::CallResult(_)
+            ),
+            fact.partial_callback,
+        ));
+    }
+    observed.sort_unstable();
+    assert_eq!(observed, [(false, None), (true, Some(step.id))]);
+}
+
 struct Case {
     language: &'static str,
     file: &'static str,

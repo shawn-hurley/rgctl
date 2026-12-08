@@ -765,7 +765,7 @@ pub fn find_transitive_stub_paths(
 
     let mut hits = Vec::new();
     for rec in parked {
-        if rec.relation_type != RelationType::Calls {
+        if rec.requires_source_binding || rec.relation_type != RelationType::Calls {
             continue;
         }
         let clean_to_name = rec.to_name.split('\u{1f}').next().unwrap_or(&rec.to_name);
@@ -946,6 +946,7 @@ mod tests {
         assert_eq!(index.stubs[0].to_method, "readValue");
 
         let parked = vec![ParkedRelationRecord {
+            requires_source_binding: false,
             from_node_id: Uuid::new_v4(),
             from_qualified_name: "OrderController.submit".into(),
             from_file: "src/OrderController.java".into(),

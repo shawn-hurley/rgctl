@@ -74,6 +74,7 @@ struct Binding {
     end: usize,
     declaration: (Point, Point),
     function: Option<usize>,
+    parameter: bool,
     function_declaration: bool,
     callable: bool,
     identifier: Option<(usize, usize)>,
@@ -88,6 +89,8 @@ pub struct LexicalBinding<'s> {
     pub declaration: (usize, usize),
     pub visibility: (usize, usize),
     pub callable: bool,
+    /// The indexed declaration is a formal parameter, including typed parameters.
+    pub parameter: bool,
     pub function_declaration: bool,
     pub function: Option<usize>,
 }
@@ -157,6 +160,7 @@ impl<'s> BindingVisibility<'s> {
             declaration: binding.declaration_bytes,
             visibility: (binding.start, binding.end),
             callable: binding.callable,
+            parameter: binding.parameter,
             function_declaration: binding.function_declaration,
             function: binding.function,
         })
@@ -382,6 +386,7 @@ impl<'s> LexicalCallTargets<'s> {
                 declaration: binding.declaration_bytes,
                 visibility: (binding.start, binding.end),
                 callable: binding.callable,
+                parameter: binding.parameter,
                 function_declaration: binding.function_declaration,
                 function: binding.function,
             })
@@ -459,6 +464,7 @@ impl<'s> LexicalCallTargets<'s> {
                 ),
             ),
             function: self.functions.last().map(|scope| scope.start),
+            parameter: false,
             function_declaration: false,
             callable: false,
             identifier,
@@ -491,6 +497,7 @@ impl<'s> LexicalCallTargets<'s> {
                 ),
             ),
             function: self.functions.last().map(|scope| scope.start),
+            parameter: false,
             function_declaration: true,
             callable: true,
             identifier: Some((name_node_start, name_node_end)),
@@ -534,6 +541,7 @@ impl<'s> LexicalCallTargets<'s> {
             end: scope.end,
             declaration: (point(declaration), (end.row + 1, end.column)),
             function: self.functions.last().map(|scope| scope.start),
+            parameter,
             function_declaration: matches!(
                 declaration_kind,
                 "function_declaration"

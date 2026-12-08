@@ -158,6 +158,34 @@ rgctl dead-code -f json
 rgctl dead-code --confidence high,medium --entry-point main -f json
 ```
 
+For Python, calls in a package's `__main__.py` or in the body of a top-level
+`if __name__ == "__main__"` guard originate at a synthetic, module-qualified
+`<module-init>` node. Dead-code analysis uses this caller as a reachability root.
+CFG analysis handles the called functions through their own definitions.
+
+For Python member calls on imported module values, extraction records unique
+module assignments and import declarations. Resolution follows the assignment's
+constructor binding through source re-exports to an indexed class, then applies
+Python method dispatch. Reassignments and unresolved constructors leave the
+receiver call unresolved.
+
+Module-qualified Python calls follow unique source re-exports to the original
+function. A bound method supplied through `functools.partial` is a reference.
+RGCTL also records a call at the supplying site when the resolved callee
+directly invokes its sole parameter and the bound method executes synchronously.
+
+Literal inputs to a proven Python import loader can also select an exported
+class. An awaited local wrapper that directly awaits the class method's
+callback can transfer that invocation at the original supplying site.
+Unresolved member calls that forward a formal parameter retain their caller
+and location in the parked relation archive even when diagnostic samples
+are truncated. The archive flags these calls as requiring source binding.
+
+For a receiver supplied by a source-bound factory returning `type[Base]`,
+RGCTL records the call to the declared method. Its `Overrides` edges identify
+possible implementations, and a parked record preserves the open runtime
+binding for coverage checks.
+
 ### 4.2 Implementation Map
 
 | Subsystem | Source File | Key Types & Entry Points |

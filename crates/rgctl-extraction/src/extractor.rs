@@ -303,7 +303,15 @@ impl Extractor {
                 "javascript" | "typescript" | "python" | "dart"
             )
             .then(|| extracted.file_namespace.as_deref().map(Box::<str>::from))
-            .flatten();
+            .flatten()
+            .or_else(|| {
+                (plugin.language_id() == "python").then(|| {
+                    rgctl_plugin_helpers::qualified_names::python_file_module(
+                        logical_path.unwrap_or(path),
+                    )
+                    .into_boxed_str()
+                })
+            });
             if let Some(namespace) = file_namespace.as_deref()
                 && let Some(symbol) = extracted
                     .symbols
@@ -469,7 +477,11 @@ impl Extractor {
             builder.register_signature_matcher(&path_lossy, matcher);
         }
         if let Some(namespace) = extraction.file_namespace.take() {
-            builder.register_file_namespace(&path_lossy, namespace);
+            builder.register_file_namespace(
+                &path_lossy,
+                namespace,
+                extraction.dispatch_policy == Some(rgctl_plugin_api::DispatchPolicy::PythonC3),
+            );
         }
         if extraction.dispatch_policy.is_none()
             && extraction.signature_matcher.is_none()

@@ -2,9 +2,10 @@
 use crate::GraphBuilder;
 use rgctl_error::{Error, Result};
 use rgctl_plugin_api::Relation;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
-pub const SEMANTICS_VERSION: u32 = 38;
+use uuid::Uuid;
+pub const SEMANTICS_VERSION: u32 = 43;
 pub const DIAGNOSTIC_LIMIT: usize = 1024;
 const SEMANTICS_FILE: &str = "extraction_semantics.json";
 pub fn semantics_current(root: &Path) -> bool {
@@ -13,6 +14,20 @@ pub fn semantics_current(root: &Path) -> bool {
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|v| v["version"] == SEMANTICS_VERSION)
 }
+/// Source-bound Python invocation selected by native extraction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PythonInvocation {
+    pub caller: Uuid,
+    pub callee: Uuid,
+    pub line: usize,
+    pub column: usize,
+    /// Bound method passed as the first argument via a verified functools.partial.
+    pub partial_callback: Option<Uuid>,
+    /// The destination is a class rather than a function body.
+    #[serde(default)]
+    pub constructor: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CallableResolutionReport {
     pub schema_version: u32,

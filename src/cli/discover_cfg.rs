@@ -56,7 +56,7 @@ pub enum CfgSkipReason {
     UnsupportedLanguage,
     /// Source text was not available for the function's file.
     MissingSource,
-    /// Prototype, interface method, or abstract declaration with no executable body.
+    /// Declaration or synthetic graph node with no standalone CFG body.
     BodilessDeclaration,
     /// Parse or CFG/PDG construction failed.
     AnalysisError,
@@ -259,8 +259,9 @@ struct CfgWorkContext<'a> {
     with_operands: bool,
 }
 
-fn is_bodiless_declaration_node(func: &Node) -> bool {
-    func.get_property("callable_role") == Some("declaration")
+fn has_no_cfg_body(func: &Node) -> bool {
+    func.name == rgctl_plugin_helpers::python::MODULE_INITIALIZER_NAME
+        || func.get_property("callable_role") == Some("declaration")
 }
 
 fn alias_uuid_for(file_path: &str, function_name: &str, code_hash: &str) -> Option<Uuid> {
@@ -358,7 +359,7 @@ fn run_cfg_analysis_batch_impl(
                         all_cached = false;
                         continue;
                     };
-                    if is_bodiless_declaration_node(&func) {
+                    if has_no_cfg_body(&func) {
                         skipped_decls += 1;
                         continue;
                     }
@@ -413,7 +414,7 @@ fn run_cfg_analysis_batch_impl(
             for &idx in &group.func_indices {
                 in_group[idx] = true;
                 let func = &functions[idx];
-                if !is_bodiless_declaration_node(func)
+                if !has_no_cfg_body(func)
                     && let Some(code_hash) = func.code_hash.as_deref()
                     && try_fast_cache_hit(func, code_hash, &cache).is_some()
                 {
@@ -586,7 +587,7 @@ fn run_cfg_analysis_batch_impl(
             if in_group[idx] {
                 continue;
             }
-            if is_bodiless_declaration_node(func) {
+            if has_no_cfg_body(func) {
                 result.record_skip(
                     CfgSkipReason::BodilessDeclaration,
                     func.file_path.as_deref().unwrap_or("<unknown>"),
@@ -814,7 +815,7 @@ fn process_file_group(
             outcomes.push(Some(Err(CfgSkipReason::AnalysisError)));
             continue;
         };
-        if is_bodiless_declaration_node(func) {
+        if has_no_cfg_body(func) {
             outcomes.push(Some(Err(CfgSkipReason::BodilessDeclaration)));
             continue;
         }
@@ -915,7 +916,7 @@ fn load_incremental_cache(storage: &AnalysisStorage, _repo_root: &Path) -> CfgIn
 fn active_stable_keys(functions: &[Node], sources: Option<&FileSourceCache>) -> HashSet<String> {
     let mut keys = HashSet::new();
     for func in functions {
-        if is_bodiless_declaration_node(func) {
+        if has_no_cfg_body(func) {
             continue;
         }
         let Some(file_path) = func.file_path.as_ref() else {
@@ -1397,7 +1398,7 @@ fn try_full_incremental_shortcut(
     let mut skipped_decls = 0usize;
 
     for func in functions {
-        if is_bodiless_declaration_node(func) {
+        if has_no_cfg_body(func) {
             skipped_decls += 1;
             continue;
         }

@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod ast_coverage;
+mod backend_calls;
+mod class_bounds;
 mod depth;
+mod module_bindings;
 mod plugin;
 mod single_pass;
 pub use plugin::PythonPlugin;
