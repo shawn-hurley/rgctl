@@ -3,6 +3,9 @@
 use rgctl_plugin_api::{ImportBinding, Relation, RelationType, SourceLocation, Symbol, SymbolType};
 use tree_sitter::Node;
 
+/// Name of the synthetic caller for executable Python module entry points.
+pub const MODULE_INITIALIZER_NAME: &str = "<module-init>";
+
 /// Extract `Import` symbols from `import_statement` and `import_from_statement`.
 pub fn extract_import_symbols(
     node: Node,

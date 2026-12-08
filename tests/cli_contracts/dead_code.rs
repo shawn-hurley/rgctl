@@ -352,7 +352,9 @@ fn machine_readable_json_output() {
 use std::process::Command;
 
 fn rgctl_bin() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_BIN_EXE_rgctl"))
+    std::env::var_os("CARGO_BIN_EXE_rgctl")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_rgctl")))
 }
 
 /// Discover a scratch repo and return the parsed `dead-code` report.
@@ -380,6 +382,602 @@ fn discover_and_analyze(repo: &std::path::Path, extra_args: &[&str]) -> DeadCode
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("parse dead-code report")
+}
+
+#[test]
+fn e2e_python_main_calls_are_reachable() {
+    let repo = tempfile::tempdir().unwrap();
+    let package = repo.path().join("pkg");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        package.join("__main__.py"),
+        "from .worker import launch as run\nrun()\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("worker.py"), "def launch(): pass\n").unwrap();
+    std::fs::write(
+        repo.path().join("script.py"),
+        r#"
+def start():
+    helper()
+
+def helper(): pass
+def import_only(): pass
+def outside_guard(): pass
+def deferred(): pass
+def unused(): pass
+
+if ('__main__' == (__name__)):
+    start()
+    callback = lambda: deferred()
+else:
+    import_only()
+
+outside_guard()
+"#,
+    )
+    .unwrap();
+
+    let report = discover_and_analyze(repo.path(), &[]);
+    assert_eq!(report.summary.entry_points, 2);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.symbol_name == "unused")
+    );
+
+    let snapshot = repo.path().join(".rgctl/graph.snapshot.bin");
+    let store = rgctl_graph::SnapshotNodeStore::open(&snapshot).unwrap();
+    let columnar = store.columnar().unwrap();
+    let mut initializer_calls = std::collections::BTreeSet::new();
+    columnar
+        .for_each_edge_indexed(|from, to, edge_type| {
+            if edge_type == EdgeType::Calls
+                && let Some(caller) = columnar.node_qualified_name_str(from as usize)?
+                && caller.ends_with(".<module-init>")
+            {
+                initializer_calls.insert((
+                    caller.to_owned(),
+                    columnar
+                        .node_qualified_name_str(to as usize)?
+                        .unwrap()
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        initializer_calls,
+        [
+            (
+                "pkg.__main__.<module-init>".into(),
+                "pkg.worker.launch".into()
+            ),
+            ("script.<module-init>".into(), "script.start".into()),
+        ]
+        .into(),
+    );
+    for name in ["launch", "start", "helper"] {
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.symbol_name == name),
+            "{name} should be reachable"
+        );
+    }
+}
+
+#[test]
+fn e2e_python_imported_singleton_receiver() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    for package in ["application", "provider", "implementation", "decoy"] {
+        std::fs::create_dir(root.join(package)).unwrap();
+        std::fs::write(root.join(package).join("__init__.py"), "").unwrap();
+    }
+    std::fs::write(
+        root.join("application/__main__.py"),
+        r#"from provider.service import unique as active, reassigned, conditional, uncertain
+from provider.service import replaced, shadowed, custom
+shadowed = object()
+active.run()
+reassigned.run()
+conditional.run()
+uncertain.run()
+replaced.run()
+shadowed.run()
+custom.run()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("provider/service.py"),
+        r#"from implementation import Worker as Factory
+from implementation import Worker as Renamed
+from implementation import Worker as ReboundFactory
+from implementation import Other, Custom
+
+unique: Factory = Factory("ready")
+reassigned = Factory("first")
+reassigned = Other()
+if enabled:
+    conditional = Factory("conditional")
+uncertain = make_worker()
+replaced = ReboundFactory()
+ReboundFactory = make_factory()
+shadowed = Renamed("shadowed")
+custom = Custom()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("implementation/__init__.py"),
+        "from .workers import Worker, Other, Custom\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("implementation/workers.py"),
+        r#"class Base:
+    def run(self):
+        work()
+class Worker(Base):
+    pass
+class Other:
+    def run(self): pass
+class Custom(Base):
+    def __new__(cls): return Other()
+def work(): pass
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("decoy/workers.py"),
+        "class Worker:\n    def run(self): pass\n",
+    )
+    .unwrap();
+
+    let report = discover_and_analyze(root, &[]);
+    let out = Command::new(rgctl_bin())
+        .current_dir(root)
+        .args([
+            "-f",
+            "json",
+            "callees",
+            "<module-init>",
+            "--file",
+            "application/__main__.py",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let callees = calls["callees"].as_array().unwrap();
+    assert_eq!(callees.len(), 1, "{calls}");
+    assert_eq!(callees[0]["qualified_name"], "Base.run");
+    assert!(
+        callees[0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("implementation/workers.py")
+    );
+    let diagnostics: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join(".rgctl/callable_resolution.json")).unwrap(),
+    )
+    .unwrap();
+    let mut unresolved_lines: Vec<_> = diagnostics["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|call| {
+            call["to"] == "run"
+                && call["location"]["file"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("application/__main__.py"))
+        })
+        .map(|call| call["location"]["start_line"].as_u64().unwrap())
+        .collect();
+    unresolved_lines.sort_unstable();
+    assert_eq!(unresolved_lines, [5, 6, 7, 8, 9, 10], "{diagnostics}");
+    assert!(report.summary.reachable_symbols >= 3, "{report:?}");
+}
+
+#[test]
+fn e2e_python_module_reexports_and_partial_callbacks() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir(root.join("relay")).unwrap();
+    std::fs::write(
+        root.join("relay/__init__.py"),
+        r#"from .exports import invoke as execute, hold as hold, changed as changed, choice as choice
+from .other import choice as choice
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("relay/exports.py"),
+        r#"from .implementation import invoke as invoke, hold as hold, choice as choice
+from .implementation import invoke as changed
+changed = object()
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("relay/other.py"), "def choice(cb): return cb()\n").unwrap();
+    std::fs::write(
+        root.join("relay/implementation.py"),
+        "def invoke(cb): return cb()\ndef hold(cb): return cb\ndef choice(cb): return cb()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("driver.py"),
+        r#"import relay as network
+from functools import partial as bind
+from functools import partial as replaced
+
+replaced = object()
+
+class Driver:
+    def launched(self):
+        network.execute(bind(self.step, 2))
+
+    def deferred(self):
+        network.hold(bind(self.step, 3))
+
+    def ambiguous_export(self):
+        network.choice(bind(self.step, 4))
+
+    def rebound_export(self):
+        network.changed(bind(self.step, 5))
+
+    def rebound_partial(self):
+        network.execute(replaced(self.step, 6))
+
+    def rebound_receiver(self):
+        self = object()
+        network.execute(bind(self.step, 7))
+
+    def suspended(self):
+        network.execute(bind(self.generate, 8))
+
+    def scheduled(self):
+        network.execute(bind(self.coroutine, 9))
+
+    def generate(self, value): yield value
+
+    async def coroutine(self, value): return value
+
+    def step(self, value): return value
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("rebound.py"),
+        r#"import relay as network
+network = object()
+def launch(): network.execute(None)
+"#,
+    )
+    .unwrap();
+
+    discover_and_analyze(root, &[]);
+    let store = SnapshotNodeStore::open(&root.join(".rgctl/graph.snapshot.bin")).unwrap();
+    let col = store.columnar().unwrap();
+    let mut facts = std::collections::BTreeMap::<String, std::collections::BTreeSet<_>>::new();
+    col.for_each_edge_indexed(|from, to, kind| {
+        if matches!(kind, EdgeType::Calls | EdgeType::References)
+            && let Some(caller) = col.node_qualified_name_str(from as usize)?
+            && (caller.starts_with("Driver.")
+                || caller == "rebound.launch"
+                || caller == "relay.implementation.invoke")
+            && let Some(target) = col.node_qualified_name_str(to as usize)?
+        {
+            facts
+                .entry(caller.into())
+                .or_default()
+                .insert((kind == EdgeType::Calls, target.to_string()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let expected = [
+        (
+            "Driver.launched",
+            vec![
+                (true, "relay.implementation.invoke"),
+                (true, "Driver.step"),
+                (false, "Driver.step"),
+            ],
+        ),
+        (
+            "Driver.deferred",
+            vec![(true, "relay.implementation.hold"), (false, "Driver.step")],
+        ),
+        ("Driver.ambiguous_export", vec![(false, "Driver.step")]),
+        ("Driver.rebound_export", vec![(false, "Driver.step")]),
+        (
+            "Driver.rebound_partial",
+            vec![(true, "relay.implementation.invoke")],
+        ),
+        (
+            "Driver.rebound_receiver",
+            vec![(true, "relay.implementation.invoke")],
+        ),
+        (
+            "Driver.suspended",
+            vec![
+                (true, "relay.implementation.invoke"),
+                (false, "Driver.generate"),
+            ],
+        ),
+        (
+            "Driver.scheduled",
+            vec![
+                (true, "relay.implementation.invoke"),
+                (false, "Driver.coroutine"),
+            ],
+        ),
+    ]
+    .into_iter()
+    .map(|(caller, edges)| {
+        (
+            caller.to_owned(),
+            edges
+                .into_iter()
+                .map(|(direct, dest)| (direct, dest.to_owned()))
+                .collect(),
+        )
+    })
+    .collect();
+    assert_eq!(facts, expected);
+}
+
+#[test]
+fn e2e_python_literal_backend_and_awaited_callback() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir(root.join("adapters")).unwrap();
+    std::fs::write(root.join("adapters/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("adapters/inline.py"),
+        r#"class Adapter:
+    @classmethod
+    async def submit(cls, callback):
+        async def wrapper():
+            return await callback()
+        return await wrapper()
+
+exported = Adapter
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("adapters/deferred.py"),
+        r#"class Adapter:
+    @classmethod
+    async def submit(cls, callback):
+        async def wrapper():
+            return await callback()
+        return wrapper
+
+exported = Adapter
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("driver.py"),
+        r#"from importlib import import_module as load
+from functools import partial as bind
+
+def select_backend(name):
+    return load(f"adapters.{name}").exported
+
+class Driver:
+    async def selected(self):
+        backend = select_backend("inline")
+        return await backend.submit(bind(self.step, 1))
+
+    async def deferred(self):
+        backend = load("adapters.deferred").exported
+        return await backend.submit(bind(self.step, 2))
+
+    async def unknown(self, name: str, callback: object):
+        backend = select_backend(name)
+        return await backend.submit(callback)
+
+    async def rebound(self, callback):
+        backend = select_backend("inline")
+        backend = object()
+        return await backend.submit(callback)
+
+    async def ambiguous(self, choice, callback):
+        if choice:
+            backend = select_backend("inline")
+        else:
+            backend = select_backend("deferred")
+        return await backend.submit(callback)
+
+    async def step(self, value):
+        return value
+"#,
+    )
+    .unwrap();
+    // A dependency-side binding blocker must survive even when earlier ordinary
+    // diagnostics have exhausted the sample budget.
+    let noise = "def noisy():\n".to_owned() + &"    unindexed_function()\n".repeat(1100);
+    std::fs::write(root.join("a_noise.py"), noise).unwrap();
+    discover_and_analyze(root, &[]);
+
+    let store = SnapshotNodeStore::open(&root.join(".rgctl/graph.snapshot.bin")).unwrap();
+    let col = store.columnar().unwrap();
+    let mut calls = std::collections::BTreeSet::new();
+    col.for_each_edge_indexed(|from, to, edge| {
+        if edge == EdgeType::Calls
+            && let Some(caller) = col.node_qualified_name_str(from as usize)?
+            && caller.starts_with("Driver.")
+            && let Some(callee) = col.node_qualified_name_str(to as usize)?
+            && matches!(callee, "Adapter.submit" | "Driver.step")
+        {
+            calls.insert((
+                caller.to_owned(),
+                callee.to_owned(),
+                col.node_file_path_str(to as usize)?
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        calls,
+        [
+            (
+                "Driver.selected".into(),
+                "Adapter.submit".into(),
+                "inline.py".into()
+            ),
+            (
+                "Driver.selected".into(),
+                "Driver.step".into(),
+                "driver.py".into()
+            ),
+            (
+                "Driver.deferred".into(),
+                "Adapter.submit".into(),
+                "deferred.py".into()
+            ),
+        ]
+        .into()
+    );
+
+    let records = rgctl_extraction::load_parked_relations(
+        &root
+            .join(".rgctl")
+            .join(rgctl_extraction::PARKED_RELATIONS_FILE),
+    )
+    .unwrap();
+    let blocked: std::collections::BTreeSet<_> = records
+        .iter()
+        .filter(|record| record.binding.requires_source())
+        .map(|record| (record.from_qualified_name.as_str(), record.to_name.as_str()))
+        .collect();
+    assert_eq!(
+        blocked,
+        [
+            ("Driver.ambiguous", "submit"),
+            ("Driver.rebound", "submit"),
+            ("Driver.unknown", "submit"),
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn e2e_python_factory_class_bound_keeps_possible_overrides() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir(root.join("service")).unwrap();
+    std::fs::write(root.join("service/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("service/contract.py"),
+        r#"from abc import ABCMeta, abstractmethod
+
+class Provider(metaclass=ABCMeta):
+    @classmethod
+    @abstractmethod
+    def send(cls, callback): pass
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("service/providers.py"),
+        r#"from .contract import Provider
+
+class One(Provider):
+    @classmethod
+    def send(cls, callback): return callback()
+
+class Two(Provider):
+    @classmethod
+    def send(cls, callback): return callback()
+
+class Unrelated:
+    @classmethod
+    def send(cls, callback): return callback()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("service/start.py"),
+        r#"from __future__ import annotations
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .contract import Provider
+
+def run(name, callback):
+    try:
+        backend = choose(name)
+    except KeyError:
+        raise RuntimeError("backend unavailable")
+    return backend.send(callback)
+
+def rebound(name, callback):
+    backend = choose(name)
+    backend = object()
+    return backend.send(callback)
+
+def choose(name) -> type[Provider]:
+    return registry[name]
+"#,
+    )
+    .unwrap();
+    discover_and_analyze(root, &[]);
+    let store = SnapshotNodeStore::open(&root.join(".rgctl/graph.snapshot.bin")).unwrap();
+    let col = store.columnar().unwrap();
+    let mut declared_calls = std::collections::BTreeSet::new();
+    let mut overrides = std::collections::BTreeSet::new();
+    col.for_each_edge_indexed(|from, to, edge| {
+        if col.node_qualified_name_str(to as usize)? == Some("Provider.send")
+            && let Some(source) = col.node_qualified_name_str(from as usize)?
+        {
+            match edge {
+                EdgeType::Calls => {
+                    declared_calls.insert(source.to_owned());
+                }
+                EdgeType::Overrides => {
+                    overrides.insert(source.to_owned());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(declared_calls, ["service.start.run".into()].into());
+    assert_eq!(overrides, ["One.send".into(), "Two.send".into()].into());
+
+    let blocked = rgctl_extraction::load_parked_relations(
+        &root
+            .join(".rgctl")
+            .join(rgctl_extraction::PARKED_RELATIONS_FILE),
+    )
+    .unwrap();
+    assert!(blocked.iter().any(|record| {
+        record.from_qualified_name == "service.start.run"
+            && record.to_name == "send"
+            && record.binding.requires_source()
+    }));
 }
 
 #[test]

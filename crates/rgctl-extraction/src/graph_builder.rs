@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 #[path = "graph_builder_imports.rs"]
 mod imports;
-use imports::RegisteredImport;
+use imports::{PythonModuleMember, RegisteredImport};
 #[path = "graph_builder_calls.rs"]
 mod calls;
 #[path = "graph_builder_dispatch.rs"]
@@ -170,6 +170,12 @@ pub(crate) struct Pass2WorkerScratch {
 /// Deterministic Pass-2 resolution plan computed read-only against `&GraphBuilder`.
 pub(crate) enum NonInheritancePlan {
     Skip,
+    PythonCallback {
+        plan: Box<NonInheritancePlan>,
+        from: Uuid,
+        target: Uuid,
+        invoked: bool,
+    },
     Imported {
         from_id: Option<Uuid>,
         binding_id: Option<Uuid>,
@@ -286,9 +292,19 @@ pub struct GraphBuilder {
     /// Type members cannot be selected as free functions by lexical fallback.
     member_method_ids: FxHashSet<Uuid>,
     unresolved_calls: usize,
+    python_invocations: Option<Vec<crate::callable_resolution::PythonInvocation>>,
     callable_resolution_samples: Vec<Relation>,
+    callable_resolution_application_root: Option<std::path::PathBuf>,
+    callable_resolution_application_samples: Vec<Relation>,
     /// `file_path → (imported_symbol_or_alias → module_source_path)` from Import symbols.
     file_imports_index: FxHashMap<String, FxHashMap<String, String>>,
+    python_modules: FxHashMap<Box<str>, Option<u32>>,
+    python_module_members: FxHashMap<u32, FxHashMap<Box<str>, PythonModuleMember>>,
+    python_invokes_first_parameter: FxHashSet<Uuid>,
+    python_deferred_callables: FxHashSet<Uuid>,
+    python_coroutines: FxHashSet<Uuid>,
+    python_class_methods: FxHashSet<Uuid>,
+    python_awaits_callback: FxHashSet<Uuid>,
     source_imports: FxHashMap<u32, FxHashMap<u32, RegisteredImport>>,
     rust_modules: imports::RustModuleIndex,
     export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
@@ -385,7 +401,12 @@ impl GraphBuilder {
         self.deferred_binding_policies.insert(file, policy);
     }
 
-    pub(crate) fn register_file_namespace(&mut self, file: &str, namespace: Box<str>) {
+    pub(crate) fn register_file_namespace(
+        &mut self,
+        file: &str,
+        namespace: Box<str>,
+        python: bool,
+    ) {
         let file_id = self.intern_file(file);
         if self
             .deferred_binding_policies
@@ -393,6 +414,15 @@ impl GraphBuilder {
             .is_some_and(|policy| policy.declared_packages())
         {
             self.register_package_namespace(file, &namespace);
+        } else if python {
+            self.python_modules
+                .entry(namespace.clone())
+                .and_modify(|existing| {
+                    if *existing != Some(file_id) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(file_id));
         }
         self.import_file_modules.entry(file_id).or_insert(namespace);
     }
@@ -2048,6 +2078,32 @@ impl GraphBuilder {
         relation: &Relation,
         scratch: &mut Pass2WorkerScratch,
     ) -> NonInheritancePlan {
+        let plan = self.resolve_base_relation(relation, scratch);
+        if relation.python_partial_callback.is_none() {
+            return plan;
+        }
+        let (from, to) = match &plan {
+            NonInheritancePlan::Imported { from_id, to_id, .. }
+            | NonInheritancePlan::Standard { from_id, to_id, .. } => (*from_id, *to_id),
+            _ => return plan,
+        };
+        let Some(from) = from else { return plan };
+        let Some((target, invoked)) = self.resolve_python_partial_callback(relation, to) else {
+            return plan;
+        };
+        NonInheritancePlan::PythonCallback {
+            plan: Box::new(plan),
+            from,
+            target,
+            invoked,
+        }
+    }
+
+    fn resolve_base_relation(
+        &self,
+        relation: &Relation,
+        scratch: &mut Pass2WorkerScratch,
+    ) -> NonInheritancePlan {
         if relation.relation_type == RelationType::Calls {
             if relation.import_call.is_some() && !relation.indirect_call {
                 return self.resolve_import_plan(relation);
@@ -2298,6 +2354,65 @@ impl GraphBuilder {
         }
     }
 
+    /// Retain source-bound Python call sites for interprocedural callable analysis.
+    pub fn collect_python_invocations(&mut self) {
+        self.python_invocations = Some(Vec::new());
+    }
+
+    /// Drain invocation facts before finishing the snapshot.
+    pub fn take_python_invocations(&mut self) -> Vec<crate::callable_resolution::PythonInvocation> {
+        self.python_invocations.take().unwrap_or_default()
+    }
+
+    fn record_python_invocation(&mut self, relation: &Relation, plan: &NonInheritancePlan) {
+        if relation.language_str() != Some("python")
+            || relation.relation_type != RelationType::Calls
+            || self.python_invocations.is_none()
+        {
+            return;
+        }
+        let (plan, partial_callback) = match plan {
+            NonInheritancePlan::PythonCallback { plan, target, .. } => {
+                (plan.as_ref(), Some(*target))
+            }
+            _ => (plan, None),
+        };
+        let (caller, callee) = match plan {
+            NonInheritancePlan::Imported {
+                from_id: Some(caller),
+                to_id,
+                ..
+            } => (*caller, *to_id),
+            NonInheritancePlan::Standard {
+                from_id: Some(caller),
+                to_id,
+                ..
+            } => (
+                *caller,
+                to_id.filter(|id| self.call_base_candidate_eligible(id, relation)),
+            ),
+            _ => return,
+        };
+        let (callee, constructor) =
+            if let Some(callee) = callee.filter(|id| self.is_callable_id(*id)) {
+                (callee, false)
+            } else if let Some(class) = self.resolve_python_constructor(relation) {
+                (class, true)
+            } else {
+                return;
+            };
+        if let Some(invocations) = &mut self.python_invocations {
+            invocations.push(crate::callable_resolution::PythonInvocation {
+                caller,
+                callee,
+                line: relation.location.start_line,
+                column: relation.location.start_column,
+                partial_callback,
+                constructor,
+            });
+        }
+    }
+
     /// Sequentially materialize external stubs (if needed), park unresolved relations, and commit the edge.
     pub(crate) fn apply_non_inheritance_plan(
         &mut self,
@@ -2305,8 +2420,9 @@ impl GraphBuilder {
         plan: NonInheritancePlan,
         runtime_stub_qns: &mut FxHashSet<String>,
     ) -> Result<()> {
-        match plan {
-            NonInheritancePlan::Skip => Ok(()),
+        self.record_python_invocation(relation, &plan);
+        match self.commit_non_inheritance_callback(relation, plan) {
+            NonInheritancePlan::Skip | NonInheritancePlan::PythonCallback { .. } => Ok(()),
             NonInheritancePlan::Imported {
                 from_id,
                 binding_id,
@@ -2380,7 +2496,7 @@ impl GraphBuilder {
             self.prepare_dispatch();
             let plan =
                 self.resolve_non_inheritance_relation(relation, &mut Pass2WorkerScratch::default());
-            return match plan {
+            return match self.commit_non_inheritance_callback(relation, plan) {
                 NonInheritancePlan::Imported {
                     from_id,
                     binding_id,
@@ -2793,6 +2909,8 @@ impl GraphBuilder {
         let effective_qualified_hint = to_qualified_hint
             .clone()
             .or_else(|| relation.to_qualified_hint.clone());
+        let open_dispatch = relation.python_class_bound.is_some() && to_id.is_some();
+        let needs_source_binding = self.deferred_binding_for(relation, false).requires_source();
         let call_parkable = match relation.call_binding {
             rgctl_plugin_api::CallBinding::Named => true,
             rgctl_plugin_api::CallBinding::Receiver | rgctl_plugin_api::CallBinding::Qualified => {
@@ -2804,12 +2922,13 @@ impl GraphBuilder {
             && !relation.indirect_call
             && (relation.relation_type != RelationType::Calls
                 || call_parkable
+                || needs_source_binding
                 || (to_id.is_none() && self.can_park_imported_receiver(relation)))
         {
             self.park_relation_if_needed(
                 relation,
                 from,
-                *to_id,
+                to_id.filter(|_| !open_dispatch),
                 to_type_hint
                     .clone()
                     .or_else(|| relation.to_type_hint.clone())
@@ -2828,20 +2947,12 @@ impl GraphBuilder {
             );
         }
 
-        if signature_call && (from_id.is_none() || to_id.is_none()) {
-            self.unresolved_calls += 1;
-            if self.callable_resolution_samples.len() < crate::callable_resolution::DIAGNOSTIC_LIMIT
-            {
-                let mut sample = relation.clone();
-                if !sample.metadata.is_object() {
-                    sample.metadata = serde_json::Value::Object(serde_json::Map::new());
-                }
-                sample.metadata["resolution_reason"] = if relation.indirect_call {
-                    "The callee is a lexical value; direct declaration lookup is not applicable"
-                } else {
-                    "No unique canonical callable matched the available source evidence; no name-only overload fallback was applied"
-                }.into();
-                self.callable_resolution_samples.push(sample);
+        if signature_call && (from_id.is_none() || to_id.is_none() || open_dispatch) {
+            if needs_source_binding && from_id.is_some() && !relation.indirect_call {
+                // The parked record has a caller and is available independently of samples.
+                self.unresolved_calls += 1;
+            } else {
+                self.record_unresolved_callable(relation);
             }
         }
 
@@ -3359,12 +3470,44 @@ impl GraphBuilder {
         by_file.get("*").cloned()
     }
 
+    fn record_unresolved_callable(&mut self, relation: &Relation) {
+        self.unresolved_calls += 1;
+        let samples = if self
+            .callable_resolution_application_root
+            .as_ref()
+            .is_some_and(|root| Path::new(&relation.location.file).starts_with(root))
+        {
+            &mut self.callable_resolution_application_samples
+        } else {
+            &mut self.callable_resolution_samples
+        };
+        if samples.len() < crate::callable_resolution::DIAGNOSTIC_LIMIT {
+            let mut sample = relation.clone();
+            if !sample.metadata.is_object() {
+                sample.metadata = serde_json::Value::Object(serde_json::Map::new());
+            }
+            sample.metadata["resolution_reason"] = if relation.indirect_call {
+                "The callee is a lexical value; direct declaration lookup is not applicable"
+            } else {
+                "No unique canonical callable matched the available source evidence; no name-only overload fallback was applied"
+            }.into();
+            samples.push(sample);
+        }
+    }
+
+    /// Reserve an independent diagnostic sample for application-source calls
+    /// when a scan includes a much larger dependency environment.
+    pub fn set_callable_resolution_application_root(&mut self, root: &Path) {
+        self.callable_resolution_application_root = Some(root.to_path_buf());
+    }
+
     /// Bounded diagnostic evidence for missing or ambiguous canonical calls.
     pub fn take_callable_resolution_report(
         &mut self,
     ) -> crate::callable_resolution::CallableResolutionReport {
         let unresolved_calls = std::mem::take(&mut self.unresolved_calls);
         let mut samples = std::mem::take(&mut self.callable_resolution_samples);
+        samples.append(&mut self.callable_resolution_application_samples);
         samples.sort_by(|a, b| {
             (
                 &a.location.file,

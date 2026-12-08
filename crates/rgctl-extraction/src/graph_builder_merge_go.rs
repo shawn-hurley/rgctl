@@ -54,7 +54,7 @@ impl GraphBuilder {
                 .insert(file, DispatchPolicy::GoPromotion);
             if let Some(package) = node.get_property("go_package") {
                 builder.register_package_namespace(path, package);
-                builder.register_file_namespace(path, package.into());
+                builder.register_file_namespace(path, package.into(), false);
             }
             // A saved GOPATH selection refers to the directory at discovery,
             // before merge namespaced the admitted file paths.

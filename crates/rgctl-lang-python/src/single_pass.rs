@@ -1,12 +1,13 @@
 //! Single-pass AST extraction for Python (`ScopeStack` + `KindDispatchTable`).
 
-use crate::depth;
 use crate::plugin::{PythonPlugin, instantiation_target};
+use crate::{depth, module_bindings::ModuleBindings};
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
+use rgctl_plugin_helpers::python::MODULE_INITIALIZER_NAME;
 use rgctl_plugin_helpers::{
     decorators_for_node, extract_python_class_extends_relations, extract_python_import_symbols,
-    python_source_location,
+    python_source_location, record_symbol_spans,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -128,13 +129,55 @@ struct PendingSubscript<'a> {
 }
 
 enum Visit<'a> {
-    Pre(Node<'a>, usize),
+    Pre(Node<'a>, usize, bool),
     /// Pop one scope frame pushed on the matching Pre.
     LeaveScope,
     /// Pop a control-flow GuardBlock and decrement cognitive nesting.
     LeaveGuard,
     /// Leave module-level typing / ImportError guard (binding harvest).
     LeaveTypingGuard,
+}
+
+fn unparenthesized(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let mut cursor = node.walk();
+        let Some(child) = node
+            .named_children(&mut cursor)
+            .find(|child| !child.is_extra())
+        else {
+            break;
+        };
+        node = child;
+    }
+    node
+}
+
+pub(crate) fn main_guard_body<'a>(node: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+    let condition = unparenthesized(node.child_by_field_name("condition")?);
+    if condition.kind() != "comparison_operator" {
+        return None;
+    }
+    let mut cursor = condition.walk();
+    let mut operators = condition.children_by_field_name("operators", &mut cursor);
+    if operators.next()?.kind() != "==" || operators.next().is_some() {
+        return None;
+    }
+    let mut cursor = condition.walk();
+    let mut operands = condition
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra())
+        .map(unparenthesized);
+    let left = operands.next()?;
+    let right = operands.next()?;
+    let is_name =
+        |node: Node<'_>| node.kind() == "identifier" && node.utf8_text(source) == Ok("__name__");
+    let is_main = |node: Node<'_>| {
+        node.kind() == "string"
+            && matches!(node.utf8_text(source), Ok("'__main__'" | "\"__main__\""))
+    };
+    ((is_name(left) && is_main(right)) || (is_main(left) && is_name(right)))
+        .then(|| node.child_by_field_name("consequence"))
+        .flatten()
 }
 
 fn decorator_from_name(node: Node, source: &[u8]) -> Option<String> {
@@ -185,6 +228,10 @@ fn emit_decorators_for_node(
     }
 }
 
+pub(crate) fn is_main_module(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "__main__.py")
+}
+
 /// Single iterative DFS: symbols + depth relations + deferred calls + complexity.
 pub fn extract_all_single_pass(
     plugin: &PythonPlugin,
@@ -207,7 +254,16 @@ pub fn extract_all_single_pass_in_repo(
             line: 0,
             message: e,
         })?;
-    let root = tree.root_node();
+    extract_all_from_tree(plugin, file_path, logical_path, source, tree.root_node())
+}
+
+pub(crate) fn extract_all_from_tree(
+    plugin: &PythonPlugin,
+    file_path: &Path,
+    logical_path: Option<&Path>,
+    source: &[u8],
+    root: Node<'_>,
+) -> Result<ExtractAllResult> {
     let file_path_str = file_path.to_string_lossy();
     let dispatch = python_dispatch();
 
@@ -216,11 +272,13 @@ pub fn extract_all_single_pass_in_repo(
         rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut entry_module_calls = Vec::new();
     let mut pending_subscripts: Vec<PendingSubscript<'_>> = Vec::new();
     let mut typing_guard_depth: u32 = 0;
     let mut depth_warned = false;
+    let mut module_bindings = ModuleBindings::default();
 
-    let mut stack = vec![Visit::Pre(root, 0)];
+    let mut stack = vec![Visit::Pre(root, 0, is_main_module(file_path))];
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -236,7 +294,7 @@ pub fn extract_all_single_pass_in_repo(
             Visit::LeaveTypingGuard => {
                 typing_guard_depth = typing_guard_depth.saturating_sub(1);
             }
-            Visit::Pre(node, depth) => {
+            Visit::Pre(node, depth, in_entry_body) => {
                 if depth > AST_MAX_DEPTH {
                     if !depth_warned {
                         tracing::warn!(
@@ -254,17 +312,26 @@ pub fn extract_all_single_pass_in_repo(
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
                         if let Some(child) = node.child(i) {
-                            stack.push(Visit::Pre(child, depth + 1));
+                            stack.push(Visit::Pre(child, depth + 1, in_entry_body));
                         }
                     }
                     continue;
                 }
                 let kind = node.kind();
+                let at_module_scope = ctx.scopes.depth() == 0;
+                if at_module_scope || kind == "global_statement" {
+                    module_bindings.observe_write(node, source);
+                }
 
                 // --- Symbols + scope enter ---
                 let mut pushed_scope = false;
                 match kind {
                     "function_definition" => {
+                        if at_module_scope {
+                            module_bindings.declare_function(node, source, ctx.symbols.len());
+                        } else if ctx.scopes.current_function().is_none() {
+                            module_bindings.class_method(node, source, ctx.symbols.len());
+                        }
                         let sym = plugin.extract_function(node, source, &file_path_str)?;
                         let params = sym.parameters.len() as u32;
                         let loc = ((node.end_position().row - node.start_position().row) + 1).max(1)
@@ -289,6 +356,9 @@ pub fn extract_all_single_pass_in_repo(
                         pushed_scope = true;
                     }
                     "class_definition" => {
+                        if at_module_scope {
+                            module_bindings.declare_class(node, source, ctx.symbols.len());
+                        }
                         let sym = plugin.extract_class(node, source, &file_path_str)?;
                         let name = sym.name.clone();
                         let qn = sym.qualified_name.clone().unwrap_or_else(|| name.clone());
@@ -317,6 +387,9 @@ pub fn extract_all_single_pass_in_repo(
                             for sym in &mut imports {
                                 sym.metadata["guard"] = serde_json::json!("typing");
                             }
+                        }
+                        if at_module_scope {
+                            module_bindings.imports(node, source, ctx.symbols.len(), &imports);
                         }
                         ctx.symbols.extend(imports);
                     }
@@ -390,6 +463,8 @@ pub fn extract_all_single_pass_in_repo(
                                 from_symbol_idx: idx,
                             });
                         }
+                    } else if in_entry_body {
+                        entry_module_calls.push(node);
                     }
                 }
 
@@ -440,6 +515,16 @@ pub fn extract_all_single_pass_in_repo(
                                 .unwrap_or(0);
                             ctx.scopes.note_branch(delta);
                         }
+                        "yield" => {
+                            if let Some(index) = ctx
+                                .scopes
+                                .current_function()
+                                .and_then(|frame| frame.symbol_idx)
+                            {
+                                ctx.symbols[index].python_deferred_body = true;
+                                ctx.symbols[index].python_coroutine = false;
+                            }
+                        }
                         "return_statement" => {
                             ctx.scopes.note_return();
                         }
@@ -451,10 +536,24 @@ pub fn extract_all_single_pass_in_repo(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
+                let entry_branch = if kind == "if_statement"
+                    && node.parent().is_some_and(|parent| parent == root)
+                {
+                    main_guard_body(node, source)
+                } else {
+                    None
+                };
+                let deferred_body = if in_entry_body && kind == "lambda" {
+                    node.child_by_field_name("body")
+                } else {
+                    None
+                };
                 let child_start = stack.len();
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
-                    stack.push(Visit::Pre(child, depth + 1));
+                    let child_is_entry = entry_branch.map_or(in_entry_body, |body| body == child)
+                        && deferred_body != Some(child);
+                    stack.push(Visit::Pre(child, depth + 1, child_is_entry));
                 }
                 stack[child_start..].reverse();
             }
@@ -469,6 +568,31 @@ pub fn extract_all_single_pass_in_repo(
         .map(|s| s.name.clone())
         .collect();
 
+    module_bindings.finish(&mut ctx.symbols, &file_path_str);
+    let module_path = logical_path.unwrap_or(file_path);
+    let entry_module_index = (!entry_module_calls.is_empty()).then(|| {
+        let name = MODULE_INITIALIZER_NAME;
+        let namespace = rgctl_plugin_helpers::qualified_names::python_file_module(
+            logical_path.unwrap_or(file_path),
+        );
+        let index = ctx.symbols.len();
+        let mut symbol = Symbol {
+            name: name.into(),
+            symbol_type: SymbolType::Function,
+            qualified_name: Some(format!("{namespace}.{name}")),
+            qualified_name_origin: QualifiedNameOrigin::File,
+            location: python_source_location(root, &file_path_str),
+            language: Some(std::borrow::Cow::Borrowed("python")),
+            ..Default::default()
+        };
+        record_symbol_spans(&mut symbol, root, None);
+        ctx.symbols.push(symbol);
+        pending_calls.extend(entry_module_calls.into_iter().map(|node| PendingCall {
+            node,
+            from_symbol_idx: index,
+        }));
+        index
+    });
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
     let mut import_call_sites = Vec::with_capacity(pending_calls.len());
     for pending in pending_calls {
@@ -558,28 +682,62 @@ pub fn extract_all_single_pass_in_repo(
     );
 
     let mut result = ExtractAllResult::from_parts(ctx.symbols, relations);
+    // Keep the synthetic initializer out of lexical scope qualification.
+    let declaration_count = entry_module_index.unwrap_or(result.symbols.len());
     result.file_namespace = rgctl_plugin_helpers::qualified_names::qualify_python_file_in_module(
         file_path,
         logical_path.unwrap_or(file_path),
-        &mut result.symbols,
+        &mut result.symbols[..declaration_count],
         &mut result.relations,
-    );
+    )
+    .or_else(|| {
+        entry_module_index.map(|_| {
+            rgctl_plugin_helpers::qualified_names::python_file_module(module_path).into_boxed_str()
+        })
+    });
     rgctl_plugin_helpers::callable_identity::finish(
         rgctl_plugin_helpers::callable_identity::Policy::Python,
         &mut result.symbols,
         &mut result.relations,
     );
     let values = lexical_targets.value_visibility();
+    let import_index = (!import_call_sites.is_empty())
+        .then(|| rgctl_plugin_api::ImportCallIndex::new(&result.symbols));
+    let class_bounds = import_index.as_ref().and_then(|_| {
+        crate::class_bounds::ClassBounds::new(root, source, lexical_targets.binding_facts())
+    });
     lexical_targets.apply_with_visibility(
         file_path,
         &result.symbols,
         &mut result.relations,
         &values,
     );
-    if !import_call_sites.is_empty() {
-        let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    if let Some(import_index) = import_index {
+        let imports_partial = result.symbols.iter().any(|symbol| {
+            symbol.import_binding.as_ref().is_some_and(|binding| {
+                binding.module.as_deref() == Some("functools")
+                    && binding
+                        .imported
+                        .as_deref()
+                        .is_none_or(|name| name == "partial")
+            })
+        });
         let receiver_index =
             crate::semantics::ReceiverBindings::new(root, source, &result.symbols, &values);
+        let backends = result
+            .symbols
+            .iter()
+            .any(|symbol| {
+                symbol.import_binding.as_ref().is_some_and(|binding| {
+                    binding.module.as_deref() == Some("importlib")
+                        && binding
+                            .imported
+                            .as_deref()
+                            .is_none_or(|name| name == "import_module")
+                })
+            })
+            .then(|| crate::backend_calls::BackendCalls::new(root, source, &import_index));
+
         for (node, owner, range) in import_call_sites {
             crate::semantics::annotate_import_call(
                 node,
@@ -594,8 +752,62 @@ pub fn extract_all_single_pass_in_repo(
                 source,
                 &values,
                 &result.symbols[owner],
-                &mut result.relations[range],
+                &mut result.relations[range.clone()],
             );
+            if let Some(relation) = result.relations[range.clone()].iter_mut().find(|relation| {
+                relation.relation_type == RelationType::Calls
+                    && relation.call_binding == CallBinding::Receiver
+                    && relation.dispatch.is_none()
+            }) {
+                relation.python_forwards_formal = crate::semantics::forwards_formal(
+                    node,
+                    source,
+                    &values,
+                    &result.symbols[owner],
+                );
+                relation.python_imported_class = backends
+                    .as_ref()
+                    .and_then(|backends| {
+                        backends.receiver(
+                            root,
+                            node,
+                            source,
+                            &result.symbols[owner],
+                            &import_index,
+                            &values,
+                        )
+                    })
+                    .map(Box::new);
+                if relation.python_imported_class.is_none() {
+                    relation.python_class_bound = class_bounds
+                        .as_ref()
+                        .and_then(|bounds| {
+                            bounds.receiver(
+                                root,
+                                node,
+                                source,
+                                &result.symbols[owner],
+                                &import_index,
+                                &values,
+                            )
+                        })
+                        .map(Box::new);
+                }
+            }
+            if imports_partial
+                && let Some(callback) = receiver_index.partial_callback(
+                    node,
+                    source,
+                    &import_index,
+                    &values,
+                    &result.symbols[owner],
+                )
+                && let Some(relation) = result.relations[range]
+                    .iter_mut()
+                    .find(|relation| relation.relation_type == RelationType::Calls)
+            {
+                relation.python_partial_callback = Some(Box::new(callback));
+            }
         }
     }
     Ok(result)

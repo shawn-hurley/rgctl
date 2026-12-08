@@ -148,14 +148,8 @@ pub fn qualify_go_file(
     Some(package.into())
 }
 
-/// Fill absent Python names while deriving the module prefix from `module_path`
-/// (`pkg/__init__.py` -> `pkg`).
-pub fn qualify_python_file_in_module(
-    file_path: &Path,
-    module_path: &Path,
-    symbols: &mut [Symbol],
-    relations: &mut [Relation],
-) -> Option<Box<str>> {
+/// Derive the Python module namespace, using the package for `__init__.py`.
+pub fn python_file_module(module_path: &Path) -> String {
     let mut module = file_module(module_path);
     if module_path
         .file_stem()
@@ -164,9 +158,20 @@ pub fn qualify_python_file_in_module(
     {
         module.truncate(package.len());
     }
+    module
+}
+
+/// Fill absent Python names while deriving the module prefix from `module_path`
+/// (`pkg/__init__.py` -> `pkg`).
+pub fn qualify_python_file_in_module(
+    file_path: &Path,
+    module_path: &Path,
+    symbols: &mut [Symbol],
+    relations: &mut [Relation],
+) -> Option<Box<str>> {
     qualify_with_module(
         file_path,
-        module,
+        python_file_module(module_path),
         QualifiedNameOrigin::File,
         symbols,
         relations,
@@ -363,17 +368,10 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
             }
             parts.join(".")
         }
+    } else if language == "python" {
+        python_file_module(logical_path)
     } else {
-        let mut m = file_module(logical_path);
-        if language == "python"
-            && logical_path
-                .file_stem()
-                .is_some_and(|stem| stem == "__init__")
-            && let Some((package, _)) = m.rsplit_once('.')
-        {
-            m.truncate(package.len());
-        }
-        m
+        file_module(logical_path)
     };
     if module.is_empty() || module == old_context {
         return;
@@ -477,6 +475,11 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
             }
         }
         for relation in &mut result.relations {
+            if let Some(callback) = relation.python_partial_callback.as_mut()
+                && let Some(renamed) = renamed_types.get(callback.owner.as_ref())
+            {
+                callback.owner = renamed.clone().into_boxed_str();
+            }
             if let Some(dispatch) = relation.dispatch.as_mut() {
                 if let Some(renamed) = renamed_types.get(dispatch.owner.as_ref()) {
                     dispatch.owner = renamed.clone().into_boxed_str();

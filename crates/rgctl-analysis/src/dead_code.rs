@@ -7,6 +7,7 @@ use rgctl_error::Result;
 use rgctl_graph::SnapshotNodeStore;
 use rgctl_graph::schema::{EdgeType, Node, NodeType};
 use rgctl_plugin_api::SymbolVisibility;
+use rgctl_plugin_helpers::python::MODULE_INITIALIZER_NAME;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use uuid::Uuid;
@@ -734,6 +735,9 @@ impl<'a> DeadCodeAnalyzer<'a> {
         // `main` / `crate::main`, Go, C/C++, Bash/Lua/Dart `main`).
         let simple = simple_name_segment(name);
         if simple == "main" || simple == "__init__" {
+            return true;
+        }
+        if name == MODULE_INITIALIZER_NAME {
             return true;
         }
         // C# / F# `Program.Main` — PascalCase `Main`, gated to `.cs`/`.fs`

@@ -135,6 +135,9 @@ impl GraphBuilder {
     }
 
     pub(super) fn resolve_bound_call_target(&self, relation: &Relation) -> Option<Uuid> {
+        if relation.python_imported_class.is_some() && !relation.indirect_call {
+            return self.resolve_python_imported_class(relation);
+        }
         if relation.indirect_call || relation.call_binding == CallBinding::Unresolved {
             return None;
         }
@@ -143,6 +146,9 @@ impl GraphBuilder {
             && relation.call_signature.is_none()
         {
             return None;
+        }
+        if relation.python_class_bound.is_some() {
+            return self.resolve_python_class_bound(relation);
         }
         if let Some(selected) = self.resolve_dispatch_call(relation) {
             return selected.filter(|id| self.dispatch_candidate_eligible(id, relation));

@@ -4,7 +4,8 @@
 //! using TreeSitter.
 
 use crate::single_pass::{
-    extract_all_single_pass, extract_all_single_pass_in_repo, python_ast_handlers,
+    extract_all_from_tree, extract_all_single_pass, extract_all_single_pass_in_repo,
+    is_main_module, main_guard_body, python_ast_handlers,
 };
 #[cfg(test)]
 use rgctl_plugin_api::RelationType;
@@ -13,6 +14,7 @@ use rgctl_plugin_api::{
     Relation, Result, SourceLocation, Symbol, SymbolType, complexity_from_metadata,
     parse_with_pool,
 };
+use rgctl_plugin_helpers::python::MODULE_INITIALIZER_NAME;
 use rgctl_plugin_helpers::{
     containing_class_name, extract_python_import_symbols, python_simple_type_name,
     record_symbol_spans,
@@ -42,6 +44,7 @@ impl PythonPlugin {
         let mut name = None;
         let mut parameters = Vec::new();
         let mut modifiers = Vec::new();
+        let mut python_deferred_body = false;
         let mut documentation = None;
         let mut return_type = None;
 
@@ -76,6 +79,7 @@ impl PythonPlugin {
                         }
                     }
                 }
+                "async" => python_deferred_body = true,
                 "decorator" => {
                     modifiers.push(child.utf8_text(source)?.to_string());
                 }
@@ -142,6 +146,8 @@ impl PythonPlugin {
             parameters,
             fields: vec![],
             modifiers,
+            python_deferred_body,
+            python_coroutine: python_deferred_body,
             documentation,
             metadata,
             language: Some(Cow::Borrowed("python")),
@@ -726,6 +732,13 @@ impl LanguagePlugin for PythonPlugin {
     fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
         Some(&crate::semantics::SEMANTICS)
     }
+
+    fn deferred_binding_policy(&self) -> Option<rgctl_plugin_api::DeferredBindingPolicy> {
+        Some(rgctl_plugin_api::DeferredBindingPolicy::RequireSourceWhen(
+            crate::semantics::requires_source_binding,
+        ))
+    }
+
     fn language_id(&self) -> &str {
         "python"
     }
@@ -740,7 +753,16 @@ impl LanguagePlugin for PythonPlugin {
 
     fn extract_symbols(&self, file_path: &Path, source: &[u8]) -> Result<Vec<Symbol>> {
         let tree = self.parse(file_path, source)?;
-        let mut symbols = self.symbols_from_tree(tree.root_node(), source, file_path)?;
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        if is_main_module(file_path)
+            || root.named_children(&mut cursor).any(|node| {
+                node.kind() == "if_statement" && main_guard_body(node, source).is_some()
+            })
+        {
+            return Ok(extract_all_from_tree(self, file_path, None, source, root)?.symbols);
+        }
+        let mut symbols = self.symbols_from_tree(root, source, file_path)?;
         rgctl_plugin_helpers::qualified_names::qualify_python_file(
             file_path,
             &mut symbols,
@@ -785,7 +807,7 @@ impl LanguagePlugin for PythonPlugin {
         symbol: &Symbol,
         source: &[u8],
     ) -> Result<Option<ComplexityMetrics>> {
-        if symbol.symbol_type != SymbolType::Function {
+        if symbol.symbol_type != SymbolType::Function || symbol.name == MODULE_INITIALIZER_NAME {
             return Ok(None);
         }
 

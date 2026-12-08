@@ -5,7 +5,8 @@ use rgctl_plugin_api::Relation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-pub const SEMANTICS_VERSION: u32 = 52;
+use uuid::Uuid;
+pub const SEMANTICS_VERSION: u32 = 53;
 pub const DIAGNOSTIC_LIMIT: usize = 1024;
 const SEMANTICS_FILE: &str = "extraction_semantics.json";
 #[derive(Serialize, Deserialize)]
@@ -59,6 +60,20 @@ pub fn go_context_requires_rebuild(snapshot: &Path, source: &Path, admitting_go:
             s.version != SEMANTICS_VERSION || g.changed(source)
         })
     })
+}
+
+/// Source-bound Python invocation selected by native extraction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PythonInvocation {
+    pub caller: Uuid,
+    pub callee: Uuid,
+    pub line: usize,
+    pub column: usize,
+    /// Bound method passed as the first argument via a verified functools.partial.
+    pub partial_callback: Option<Uuid>,
+    /// The destination is a class rather than a function body.
+    #[serde(default)]
+    pub constructor: bool,
 }
 
 #[derive(Debug, Serialize)]

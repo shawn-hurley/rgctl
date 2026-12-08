@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, LexicalCallTargets};
 use tree_sitter::Node;
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::PythonC3,
-    version: 7,
+    version: 12,
     ..LanguageSemantics::new("python", CallNamespace::Values, true, observe)
 };
 
@@ -160,6 +160,12 @@ fn linear_statement(statement: Node<'_>) -> bool {
             return false;
         }
     }
+    // The receiver and arguments to a terminal await are evaluated before
+    // suspension, so a straight-line prefix can prove their local bindings.
+    let terminal_await = (statement.kind() == "return_statement")
+        .then(|| statement.named_child(0))
+        .flatten()
+        .filter(|child| child.kind() == "await");
     let mut pending = vec![(statement, 0usize)];
     while let Some((node, depth)) = pending.pop() {
         if depth > 2048 {
@@ -171,9 +177,11 @@ fn linear_statement(statement: Node<'_>) -> bool {
                 | "augmented_assignment"
                 | "yield"
                 | "yield_from"
-                | "await"
                 | "delete_statement"
         ) {
+            return false;
+        }
+        if node.kind() == "await" && terminal_await != Some(node) {
             return false;
         }
         if matches!(node.kind(), "lambda" | "generator_expression") {
@@ -528,9 +536,40 @@ impl<'a> ReceiverBindings<'a> {
         else {
             return;
         };
-        let Some(object) = function.child_by_field_name("object") else {
-            return;
-        };
+        let declared = self.attribute_receiver(function, source, values, caller);
+        for relation in relations
+            .iter_mut()
+            .filter(|r| r.relation_type == rgctl_plugin_api::RelationType::Calls)
+        {
+            if relation.import_call.is_some() {
+                continue;
+            }
+            relation.call_binding = rgctl_plugin_api::CallBinding::Receiver;
+            relation.to_identity_discriminator = None;
+            relation.inferred_callable_owner = false;
+            relation.dispatch = None;
+            if let Some(declared) = declared {
+                relation.dispatch = Some(Box::new(rgctl_plugin_api::CallDispatch {
+                    kind: rgctl_plugin_api::DispatchKind::Receiver,
+                    owner: declared
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&declared.name)
+                        .into(),
+                    selector: None,
+                }));
+            }
+        }
+    }
+
+    fn attribute_receiver(
+        &self,
+        function: Node<'_>,
+        source: &[u8],
+        values: &rgctl_plugin_api::BindingVisibility<'_>,
+        caller: &rgctl_plugin_api::Symbol,
+    ) -> Option<&'a rgctl_plugin_api::Symbol> {
+        let object = function.child_by_field_name("object")?;
         let receiver = if object.kind() == "attribute" {
             object.child_by_field_name("object")
         } else {
@@ -543,7 +582,7 @@ impl<'a> ReceiverBindings<'a> {
             && receiver_name
                 .filter(|name| matches!(*name, "self" | "cls"))
                 .filter(|name| caller.parameters.first().is_some_and(|p| p.name == *name))
-                .and_then(|name| values.binding_at(name, call.start_byte()))
+                .and_then(|name| values.binding_at(name, function.start_byte()))
                 .is_some_and(|binding| {
                     binding.function.and_then(|at| u32::try_from(at).ok()) == caller.start_byte
                         && binding.identifier == Some(binding.declaration)
@@ -554,63 +593,108 @@ impl<'a> ReceiverBindings<'a> {
             .and_then(|q| q.rsplit_once('.').map(|(owner, _)| owner))
             .and_then(|owner| self.classes.get(owner))
             .and_then(|entry| *entry);
-        for relation in relations
-            .iter_mut()
-            .filter(|r| r.relation_type == rgctl_plugin_api::RelationType::Calls)
-        {
-            if relation.import_call.is_some() {
-                continue;
-            }
-            relation.call_binding = rgctl_plugin_api::CallBinding::Receiver;
-            relation.to_identity_discriminator = None;
-            relation.inferred_callable_owner = false;
-            relation.dispatch = None;
-            // A field with the selector's name is a value, not a method binding.
-            let selector = function
-                .child_by_field_name("attribute")
-                .and_then(|n| n.utf8_text(source).ok());
-            let field_value = object.kind() == "identifier"
-                && lexical_owner.is_some_and(|owner| {
-                    self.fields
-                        .get(owner.qualified_name.as_deref().unwrap_or(&owner.name))
-                        .is_some_and(|fields| selector.is_some_and(|name| fields.contains(name)))
-                });
-            let declared = if self_parameter && lexical_owner.is_some() && !field_value {
-                if object.kind() == "identifier" {
-                    lexical_owner
-                } else {
-                    lexical_owner.and_then(|owner| {
-                        let field = object
-                            .child_by_field_name("attribute")?
-                            .utf8_text(source)
-                            .ok()?;
-                        self.constructed_fields
-                            .get(owner.qualified_name.as_deref().unwrap_or(&owner.name))?
-                            .get(field)
-                            .copied()
-                            .flatten()
-                    })
-                }
-            } else {
-                None
-            };
-            if let Some(declared) = declared.filter(|declared| {
-                !self
-                    .fields
-                    .get(declared.qualified_name.as_deref().unwrap_or(&declared.name))
+        // A field with the selector's name is a value, not a method binding.
+        let selector = function
+            .child_by_field_name("attribute")
+            .and_then(|n| n.utf8_text(source).ok());
+        let field_value = object.kind() == "identifier"
+            && lexical_owner.is_some_and(|owner| {
+                self.fields
+                    .get(owner.qualified_name.as_deref().unwrap_or(&owner.name))
                     .is_some_and(|fields| selector.is_some_and(|name| fields.contains(name)))
-            }) {
-                relation.dispatch = Some(Box::new(rgctl_plugin_api::CallDispatch {
-                    kind: rgctl_plugin_api::DispatchKind::Receiver,
-                    owner: declared
-                        .qualified_name
-                        .as_deref()
-                        .unwrap_or(&declared.name)
-                        .into(),
-                    selector: None,
-                }));
+            });
+        let declared = if self_parameter && lexical_owner.is_some() && !field_value {
+            if object.kind() == "identifier" {
+                lexical_owner
+            } else {
+                lexical_owner.and_then(|owner| {
+                    let field = object
+                        .child_by_field_name("attribute")?
+                        .utf8_text(source)
+                        .ok()?;
+                    self.constructed_fields
+                        .get(owner.qualified_name.as_deref().unwrap_or(&owner.name))?
+                        .get(field)
+                        .copied()
+                        .flatten()
+                })
             }
+        } else {
+            None
+        };
+        declared.filter(|declared| {
+            !self
+                .fields
+                .get(declared.qualified_name.as_deref().unwrap_or(&declared.name))
+                .is_some_and(|fields| selector.is_some_and(|name| fields.contains(name)))
+        })
+    }
+
+    pub(crate) fn partial_callback(
+        &self,
+        call: Node<'_>,
+        source: &[u8],
+        imports: &rgctl_plugin_api::ImportCallIndex<'_>,
+        values: &rgctl_plugin_api::BindingVisibility<'_>,
+        caller: &rgctl_plugin_api::Symbol,
+    ) -> Option<rgctl_plugin_api::PythonPartialCallback> {
+        let mut cursor = call.walk();
+        let args = call.child_by_field_name("arguments")?;
+        let mut arguments = args
+            .named_children(&mut cursor)
+            .filter(|node| !node.is_extra());
+        let partial = arguments.next()?;
+        let sole_argument = arguments.next().is_none();
+        if partial.kind() != "call" {
+            return None;
         }
+        let constructor = partial.child_by_field_name("function")?;
+        let (local, member) = match constructor.kind() {
+            "identifier" => (constructor.utf8_text(source).ok()?, None),
+            "attribute" => {
+                let object = constructor.child_by_field_name("object")?;
+                let attr = constructor
+                    .child_by_field_name("attribute")?
+                    .utf8_text(source)
+                    .ok()?;
+                if object.kind() != "identifier" || attr != "partial" {
+                    return None;
+                }
+                (object.utf8_text(source).ok()?, Some(attr))
+            }
+            _ => return None,
+        };
+        if values.binding_at(local, constructor.start_byte()).is_some() {
+            return None;
+        }
+        let wrapper = imports.select(local, member, constructor.start_byte() as u32)?;
+        if wrapper.unresolved {
+            return None;
+        }
+        let args = partial.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let method = args
+            .named_children(&mut cursor)
+            .find(|node| !node.is_extra())?;
+        if method.kind() != "attribute" {
+            return None;
+        }
+        let owner = self.attribute_receiver(method, source, values, caller)?;
+        let selector = method
+            .child_by_field_name("attribute")?
+            .utf8_text(source)
+            .ok()?;
+        Some(rgctl_plugin_api::PythonPartialCallback {
+            wrapper,
+            owner: owner
+                .qualified_name
+                .as_deref()
+                .unwrap_or(&owner.name)
+                .into(),
+            method: selector.into(),
+            sole_argument,
+            awaited: call.parent().is_some_and(|parent| parent.kind() == "await"),
+        })
     }
 }
 
@@ -650,4 +734,39 @@ fn direct_function_assignment(node: Node<'_>, method: Node<'_>) -> bool {
         .filter(|p| p.kind() == "block")
         .and_then(|p| p.parent())
         .is_some_and(|p| p.id() == method.id())
+}
+
+pub(crate) fn forwards_formal(
+    call: Node<'_>,
+    source: &[u8],
+    values: &rgctl_plugin_api::BindingVisibility<'_>,
+    caller: &rgctl_plugin_api::Symbol,
+) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let Some(argument) = args
+        .named_children(&mut cursor)
+        .find(|node| !node.is_extra())
+        .filter(|node| node.kind() == "identifier")
+    else {
+        return false;
+    };
+    let Ok(name) = argument.utf8_text(source) else {
+        return false;
+    };
+    values
+        .binding_at(name, argument.start_byte())
+        .is_some_and(|binding| {
+            binding.function.and_then(|at| u32::try_from(at).ok()) == caller.start_byte
+                && binding.parameter
+        })
+}
+
+/// These calls carry source facts that name-based snapshot merging cannot replay.
+pub(crate) fn requires_source_binding(relation: &rgctl_plugin_api::Relation) -> bool {
+    relation.python_forwards_formal
+        || relation.python_imported_class.is_some()
+        || relation.python_class_bound.is_some()
 }

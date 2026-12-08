@@ -151,7 +151,7 @@ impl GraphBuilder {
         self.resolve_exact_dispatch_type_for_call(name, file, None)
     }
 
-    fn resolve_exact_dispatch_type_for_call(
+    pub(super) fn resolve_exact_dispatch_type_for_call(
         &self,
         name: &str,
         file: Option<&str>,
@@ -637,6 +637,15 @@ impl GraphBuilder {
         let Some(owner) = owner else {
             return relation.extension_receiver_type.is_none().then_some(None);
         };
+        self.resolve_dispatch_on_owner(owner, relation)
+    }
+
+    pub(super) fn resolve_dispatch_on_owner(
+        &self,
+        owner: Uuid,
+        relation: &Relation,
+    ) -> Option<Option<Uuid>> {
+        let dispatch = relation.dispatch.as_deref();
         let kind = dispatch.map_or(DispatchKind::Receiver, |dispatch| dispatch.kind);
         let method = relation
             .to

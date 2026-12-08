@@ -116,6 +116,26 @@ pub struct Symbol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_binding: Option<Box<ImportBinding>>,
 
+    /// Stable module-level Python binding for import and receiver resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_module_binding: Option<Box<PythonModuleBinding>>,
+
+    /// A Python call returns a suspended coroutine or iterator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub python_deferred_body: bool,
+
+    /// Python coroutine function whose body can be entered by awaiting a call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub python_coroutine: bool,
+
+    /// A class method that awaits its callback through a proven local wrapper.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub python_awaits_callback: bool,
+
+    /// An unshadowed classmethod descriptor can bind this method on its class.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub python_class_method: bool,
+
     /// Child-module file stem relative to the declaring file directory, proven
     /// by an out-of-line declaration.
     /// The declaring file owns this child; `.rs` versus `/mod.rs` is resolved
@@ -382,6 +402,11 @@ impl Default for Symbol {
             symbol_type: SymbolType::Variable,
             qualified_name: None,
             import_binding: None,
+            python_module_binding: None,
+            python_deferred_body: false,
+            python_coroutine: false,
+            python_awaits_callback: false,
+            python_class_method: false,
             module_target: None,
             resolution_namespace: None,
             qualified_name_origin: QualifiedNameOrigin::Native,
@@ -562,6 +587,26 @@ pub struct Field {
     pub visibility: Option<String>,
 }
 
+/// A unique, unconditional binding with a native source declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PythonModuleBinding {
+    /// A possible binding has a conflicting write.
+    Blocked,
+    Class,
+    /// Declared type with opaque runtime allocation semantics.
+    TypeClass,
+    Import,
+    AnnotationImport,
+    /// An undecorated module function, with a proven direct callback invocation if present.
+    Function {
+        invokes_first_parameter: bool,
+    },
+    /// A module-level assignment from another stable local binding.
+    Alias(Box<str>),
+    /// Receiver constructed by a module-local name that must resolve to a class.
+    Instance(Box<str>),
+}
+
 /// Proven physical-file relationship of an out-of-line source module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleTarget {
@@ -618,6 +663,35 @@ pub struct ImportCall {
     pub member: Option<Box<str>>,
 }
 
+/// A first positional argument constructed as functools.partial of a bound method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonPartialCallback {
+    pub wrapper: ImportCall,
+    pub owner: Box<str>,
+    pub method: Box<str>,
+    pub sole_argument: bool,
+    /// The caller directly awaits the invocation that receives this argument.
+    pub awaited: bool,
+}
+
+/// A class receiver reached by an explicit importlib loader with a known input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonImportedClass {
+    pub loader: ImportCall,
+    pub factory: Option<(Box<str>, u32)>,
+    pub module: Box<str>,
+    pub export: Box<str>,
+}
+
+/// A class bound declared by the return annotation of a source-bound factory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonClassBound {
+    pub factory: Box<str>,
+    pub factory_start: u32,
+    pub class: Box<str>,
+    pub class_import: Option<ImportCall>,
+}
+
 /// A relationship between symbols (calls, uses, implements, extends, etc.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Relation {
@@ -630,6 +704,22 @@ pub struct Relation {
     /// Exact source import binding selected before graph resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_call: Option<Box<ImportCall>>,
+
+    /// Native Python callback argument evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_partial_callback: Option<Box<PythonPartialCallback>>,
+
+    /// A source-proven import expression supplying this Python class receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_imported_class: Option<Box<PythonImportedClass>>,
+
+    /// Declared receiver for possible dispatch, independent of runtime selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_class_bound: Option<Box<PythonClassBound>>,
+
+    /// This Python member call forwards one of the caller's formal parameters.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub python_forwards_formal: bool,
 
     /// Relationship type
     pub relation_type: RelationType,
@@ -866,6 +956,10 @@ impl Default for Relation {
             from: String::new(),
             to: String::new(),
             import_call: None,
+            python_partial_callback: None,
+            python_imported_class: None,
+            python_class_bound: None,
+            python_forwards_formal: false,
             relation_type: RelationType::Calls,
             location: SourceLocation {
                 file: String::new(),

@@ -1,6 +1,6 @@
 //! Indexed import resolution shared by serial and parallel graph construction.
 use super::*;
-use rgctl_plugin_api::{DeferredBinding, ImportBinding};
+use rgctl_plugin_api::{DeferredBinding, ImportBinding, PythonModuleBinding};
 
 #[derive(Default)]
 pub(super) struct GoFileImports {
@@ -14,6 +14,12 @@ pub(super) struct RegisteredImport {
     id: Uuid,
     fact: ImportBinding,
     language: Option<Box<str>>,
+}
+
+pub(super) struct PythonModuleMember {
+    id: Uuid,
+    start: u32,
+    fact: PythonModuleBinding,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -131,6 +137,42 @@ impl GraphBuilder {
     pub(super) fn index_native_import_facts(&mut self, symbol: &Symbol, node: SymbolNodeParts<'_>) {
         let file = self.intern_file(&symbol.location.file);
         self.index_source_import_binding(symbol, node.id);
+        if symbol.language_str() == Some("python") {
+            if symbol.python_deferred_body {
+                self.python_deferred_callables.insert(node.id);
+            }
+            if symbol.python_coroutine {
+                self.python_coroutines.insert(node.id);
+            }
+            if symbol.python_class_method {
+                self.python_class_methods.insert(node.id);
+            }
+            if symbol.python_awaits_callback {
+                self.python_awaits_callback.insert(node.id);
+            }
+            if matches!(
+                symbol.python_module_binding.as_deref(),
+                Some(PythonModuleBinding::Function {
+                    invokes_first_parameter: true
+                })
+            ) {
+                self.python_invokes_first_parameter.insert(node.id);
+            }
+            if let (Some(fact), Some(start)) = (&symbol.python_module_binding, symbol.start_byte) {
+                let local = symbol
+                    .import_binding
+                    .as_ref()
+                    .map_or(symbol.name.as_str(), |binding| &binding.local);
+                self.python_module_members.entry(file).or_default().insert(
+                    local.into(),
+                    PythonModuleMember {
+                        id: node.id,
+                        start,
+                        fact: fact.as_ref().clone(),
+                    },
+                );
+            }
+        }
         if symbol.language_str() == Some("rust") {
             if let Some(target) = &symbol.module_target {
                 self.rust_modules.declarations.push(RustModuleDeclaration {
@@ -319,6 +361,11 @@ impl GraphBuilder {
             .and_then(|_| self.resolve_dispatch_call(relation));
         let to_id = if terminal_call {
             None
+        } else if let Some(target) = binding.and_then(|binding| {
+            self.resolve_python_namespace_call(binding, relation)
+                .or_else(|| self.resolve_python_imported_receiver(binding, relation))
+        }) {
+            target
         } else if receiver_call && !(go && binding.is_some()) {
             self.resolve_bound_call_target(relation)
         } else if let Some(member) = member_target {
@@ -360,6 +407,432 @@ impl GraphBuilder {
         }
     }
 
+    /// A module attribute with a source-proven binding may be a re-export.
+    fn resolve_python_namespace_call(
+        &self,
+        binding: &RegisteredImport,
+        relation: &Relation,
+    ) -> Option<Option<Uuid>> {
+        if binding.language.as_deref() != Some("python")
+            || relation.relation_type != RelationType::Calls
+            || binding.fact.imported.is_some()
+            || binding.fact.scope.is_some()
+        {
+            return None;
+        }
+        let mut name = relation.import_call.as_ref()?.member.as_deref()?;
+        let source = self.lookup_file_id(&relation.location.file)?;
+        let mut file = self.python_import_file(source, binding)?;
+        let mut visited = FxHashSet::default();
+        let mut followed_export = false;
+        let source_proven = self.python_import_proven(source, binding, relation);
+        while let Some(member) = self
+            .python_module_members
+            .get(&file)
+            .and_then(|members| members.get(name))
+        {
+            if !source_proven {
+                return Some(None);
+            }
+            match member.fact {
+                PythonModuleBinding::Blocked => return Some(None),
+                PythonModuleBinding::Function { .. } => {
+                    return Some(
+                        self.call_base_candidate_eligible(&member.id, relation)
+                            .then_some(member.id),
+                    );
+                }
+                PythonModuleBinding::Import => {
+                    if !visited.insert((file, name)) {
+                        return Some(None);
+                    }
+                    followed_export = true;
+                    let Some(next) = self
+                        .source_imports
+                        .get(&file)
+                        .and_then(|imports| imports.get(&member.start))
+                        .and_then(|import| self.python_imported_member(file, import))
+                    else {
+                        break;
+                    };
+                    (file, name) = next;
+                }
+                _ => break,
+            }
+        }
+        followed_export.then_some(None)
+    }
+
+    /// Record the class denoted by an exact Python constructor call binding.
+    /// A function call, unresolved import, or ambiguous export stays unknown.
+    pub(super) fn resolve_python_constructor(&self, relation: &Relation) -> Option<Uuid> {
+        let call = relation.import_call.as_ref()?;
+        if call.unresolved || relation.indirect_call {
+            return None;
+        }
+        let source = self.lookup_file_id(&relation.location.file)?;
+        let binding = self.source_imports.get(&source)?.get(&call.binding_start)?;
+        if binding.fact.scope.is_some()
+            || binding.fact.local != call.local
+            || !self.python_import_proven(source, binding, relation)
+        {
+            return None;
+        }
+        let mut file = self.python_import_file(source, binding)?;
+        let mut name = match (binding.fact.imported.as_deref(), call.member.as_deref()) {
+            (Some(name), None) | (None, Some(name)) => name,
+            _ => return None,
+        };
+        let mut seen = FxHashSet::default();
+        while seen.insert((file, name)) {
+            let member = self.python_module_members.get(&file)?.get(name)?;
+            match member.fact {
+                PythonModuleBinding::Class => return Some(member.id),
+                PythonModuleBinding::Import => {
+                    let import = self.source_imports.get(&file)?.get(&member.start)?;
+                    (file, name) = self.python_imported_member(file, import)?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn python_import_proven(
+        &self,
+        source: u32,
+        binding: &RegisteredImport,
+        relation: &Relation,
+    ) -> bool {
+        self.python_module_members
+            .get(&source)
+            .and_then(|members| members.get(binding.fact.local.as_ref()))
+            .is_some_and(|member| {
+                member.id == binding.id
+                    && matches!(member.fact, PythonModuleBinding::Import)
+                    && relation
+                        .call_site_start_byte
+                        .is_some_and(|at| member.start < at)
+            })
+    }
+
+    /// Follow a source import through a uniquely assigned module value to
+    /// its class declaration, then use the normal language method resolver.
+    fn resolve_python_imported_receiver(
+        &self,
+        binding: &RegisteredImport,
+        relation: &Relation,
+    ) -> Option<Option<Uuid>> {
+        if binding.language.as_deref() != Some("python")
+            || relation.relation_type != RelationType::Calls
+            || relation.import_call.as_ref()?.member.is_none()
+        {
+            return None;
+        }
+        let source = self.lookup_file_id(&relation.location.file)?;
+        let (mut file, mut name) = self.python_imported_member(source, binding)?;
+        let mut visited = FxHashSet::default();
+        let mut constructor_before = None;
+        let mut instance_found = false;
+        let source_proven = self.python_import_proven(source, binding, relation);
+        while let Some(member) = self
+            .python_module_members
+            .get(&file)
+            .and_then(|members| members.get(name))
+        {
+            if !visited.insert((file, name)) {
+                break;
+            }
+            if constructor_before
+                .take()
+                .is_some_and(|before| member.start >= before)
+            {
+                break;
+            }
+            match &member.fact {
+                PythonModuleBinding::Blocked => return Some(None),
+                PythonModuleBinding::Instance(constructor) if !instance_found => {
+                    instance_found = true;
+                    if !source_proven {
+                        break;
+                    }
+                    name = constructor;
+                    constructor_before = Some(member.start);
+                }
+                PythonModuleBinding::Class if instance_found => {
+                    // A custom allocator can return another type, and a custom
+                    // attribute reader can replace an apparent class method.
+                    return if self.python_has_custom_method(member.id, "__new__")
+                        || self.python_has_custom_method(member.id, "__getattribute__")
+                    {
+                        Some(None)
+                    } else {
+                        self.resolve_dispatch_on_owner(member.id, relation)
+                    };
+                }
+                PythonModuleBinding::Import => {
+                    let next = self
+                        .source_imports
+                        .get(&file)
+                        .and_then(|imports| imports.get(&member.start))
+                        .and_then(|import| self.python_imported_member(file, import));
+                    let Some(next) = next else { break };
+                    (file, name) = next;
+                }
+                _ => break,
+            }
+        }
+        instance_found.then_some(None)
+    }
+
+    fn python_imported_member<'a>(
+        &'a self,
+        source: u32,
+        binding: &'a RegisteredImport,
+    ) -> Option<(u32, &'a str)> {
+        Some((
+            self.python_import_file(source, binding)?,
+            binding.fact.imported.as_deref()?,
+        ))
+    }
+
+    fn python_import_file(&self, source: u32, binding: &RegisteredImport) -> Option<u32> {
+        let fact = &binding.fact;
+        if fact.type_only {
+            return None;
+        }
+        let module = fact.module.as_deref()?;
+        let file = if module.starts_with('.') {
+            let files = self.import_target_files(self.file_str(source)?, binding);
+            match files.as_slice() {
+                [file] => *file,
+                _ => return None,
+            }
+        } else {
+            self.python_modules.get(module).copied().flatten()?
+        };
+        Some(file)
+    }
+
+    /// Resolve only the exact module/class selected by the proven loader input.
+    pub(super) fn resolve_python_imported_class(&self, relation: &Relation) -> Option<Uuid> {
+        let loaded = relation.python_imported_class.as_deref()?;
+        let source = self.lookup_file_id(&relation.location.file)?;
+        let imports = self.source_imports.get(&source)?;
+        let loader = imports.get(&loaded.loader.binding_start)?;
+        if loader.fact.module.as_deref() != Some("importlib")
+            || loader.fact.local != loaded.loader.local
+            || !matches!(
+                (
+                    loader.fact.imported.as_deref(),
+                    loaded.loader.member.as_deref()
+                ),
+                (Some("import_module"), None) | (None, Some("import_module"))
+            )
+            || !self.python_import_proven(source, loader, relation)
+            || self.python_modules.contains_key("importlib")
+        {
+            return None;
+        }
+        if let Some((name, at)) = &loaded.factory {
+            let member = self
+                .python_module_members
+                .get(&source)?
+                .get(name.as_ref())?;
+            if member.start != *at || !matches!(member.fact, PythonModuleBinding::Function { .. }) {
+                return None;
+            }
+        }
+
+        let mut file = self
+            .python_modules
+            .get(loaded.module.as_ref())
+            .copied()
+            .flatten()?;
+        let mut name = loaded.export.as_ref();
+        let mut visited = FxHashSet::default();
+        let mut before = None;
+        loop {
+            let member = self.python_module_members.get(&file)?.get(name)?;
+            if before.take().is_some_and(|before| member.start >= before)
+                || !visited.insert((file, name))
+            {
+                return None;
+            }
+            match &member.fact {
+                PythonModuleBinding::Class => {
+                    let target = self
+                        .resolve_dispatch_on_owner(member.id, relation)
+                        .flatten()?;
+                    return self
+                        .python_class_methods
+                        .contains(&target)
+                        .then_some(target);
+                }
+                PythonModuleBinding::Alias(local) => {
+                    name = local;
+                    before = Some(member.start);
+                }
+                PythonModuleBinding::Import => {
+                    let import = self.source_imports.get(&file)?.get(&member.start)?;
+                    (file, name) = self.python_imported_member(file, import)?;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Resolve the declared target. Runtime alternatives come from the
+    /// Overrides graph, and the annotation leaves coverage open.
+    pub(super) fn resolve_python_class_bound(&self, relation: &Relation) -> Option<Uuid> {
+        let bound = relation.python_class_bound.as_deref()?;
+        let source = self.lookup_file_id(&relation.location.file)?;
+        let members = self.python_module_members.get(&source)?;
+        let factory = members.get(bound.factory.as_ref())?;
+        if factory.start != bound.factory_start
+            || !matches!(factory.fact, PythonModuleBinding::Function { .. })
+            || members.contains_key("type")
+        {
+            return None;
+        }
+        let mut file = source;
+        let mut name = bound.class.as_ref();
+        if let Some(import) = &bound.class_import {
+            let member = members.get(name)?;
+            let binding = self
+                .source_imports
+                .get(&source)?
+                .get(&import.binding_start)?;
+            if import.unresolved
+                || import.local != binding.fact.local
+                || member.id != binding.id
+                || !matches!(
+                    member.fact,
+                    PythonModuleBinding::Import | PythonModuleBinding::AnnotationImport
+                )
+            {
+                return None;
+            }
+            (file, name) = self.python_imported_member(file, binding)?;
+        }
+        let mut visited = FxHashSet::default();
+        loop {
+            let member = self.python_module_members.get(&file)?.get(name)?;
+            match member.fact {
+                PythonModuleBinding::Class | PythonModuleBinding::TypeClass => {
+                    return self
+                        .resolve_dispatch_on_owner(member.id, relation)
+                        .flatten();
+                }
+                PythonModuleBinding::Import | PythonModuleBinding::AnnotationImport => {
+                    if !visited.insert((file, name)) {
+                        return None;
+                    }
+                    let import = self.source_imports.get(&file)?.get(&member.start)?;
+                    (file, name) = self.python_imported_member(file, import)?;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn python_has_custom_method(&self, owner: Uuid, name: &str) -> bool {
+        self.override_resolver.chain(owner).iter().any(|owner| {
+            !self
+                .override_resolver
+                .direct_methods(*owner, name)
+                .is_empty()
+        })
+    }
+
+    pub(super) fn resolve_python_partial_callback(
+        &self,
+        relation: &Relation,
+        callee: Option<Uuid>,
+    ) -> Option<(Uuid, bool)> {
+        let callback = relation.python_partial_callback.as_deref()?;
+        let source = self.lookup_file_id(&relation.location.file)?;
+        let binding = self
+            .source_imports
+            .get(&source)?
+            .get(&callback.wrapper.binding_start)?;
+        if binding.fact.module.as_deref() != Some("functools")
+            || binding.fact.local != callback.wrapper.local
+            || binding.fact.type_only
+            || !matches!(
+                (
+                    binding.fact.imported.as_deref(),
+                    callback.wrapper.member.as_deref()
+                ),
+                (Some("partial"), None) | (None, Some("partial"))
+            )
+            || !self.python_import_proven(source, binding, relation)
+            || self.python_modules.contains_key("functools")
+        {
+            return None;
+        }
+        let proof = Relation {
+            to: callback.method.to_string(),
+            location: relation.location.clone(),
+            language: Some("python".into()),
+            call_binding: rgctl_plugin_api::CallBinding::Receiver,
+            ..Default::default()
+        };
+        let owner = self.resolve_exact_dispatch_type_for_call(
+            &callback.owner,
+            Some(&relation.location.file),
+            Some(&proof),
+        )?;
+        if self.python_has_custom_method(owner, "__getattribute__") {
+            return None;
+        }
+        let target = self.resolve_dispatch_on_owner(owner, &proof).flatten()?;
+        let invoked = callback.sole_argument
+            && callee.is_some_and(|callee| {
+                if callback.awaited {
+                    self.python_awaits_callback.contains(&callee)
+                        && self.python_coroutines.contains(&target)
+                } else {
+                    self.python_invokes_first_parameter.contains(&callee)
+                        && !self.python_deferred_callables.contains(&target)
+                }
+            });
+        Some((target, invoked))
+    }
+
+    pub(super) fn commit_non_inheritance_callback(
+        &mut self,
+        relation: &Relation,
+        plan: NonInheritancePlan,
+    ) -> NonInheritancePlan {
+        let NonInheritancePlan::PythonCallback {
+            plan,
+            from,
+            target,
+            invoked,
+        } = plan
+        else {
+            return plan;
+        };
+        self.add_edge(from, target, EdgeType::References);
+        if invoked {
+            // Retain the original call site as the source. Adding a callee-to-callback
+            // edge would apply this argument to unrelated invocations of the callee.
+            let mut edge = Edge::new(from, target, EdgeType::Calls);
+            let spill_pad = if self.spill.is_some() {
+                rgctl_graph::segmented_spill::call_site_line_pad(relation.location.start_line)
+            } else {
+                edge = edge.with_property(
+                    "call_site_line".into(),
+                    relation.location.start_line.to_string(),
+                );
+                [0u8; 7]
+            };
+            self.commit_edge_with_spill_pad(edge, spill_pad);
+        }
+        *plan
+    }
+
     pub(super) fn apply_import_plan(
         &mut self,
         relation: &Relation,
@@ -367,6 +840,12 @@ impl GraphBuilder {
         binding_id: Option<Uuid>,
         to_id: Option<Uuid>,
     ) {
+        if relation.language_str() == Some("python")
+            && relation.relation_type == RelationType::Calls
+            && (from_id.is_none() || to_id.is_none())
+        {
+            self.record_unresolved_callable(relation);
+        }
         let Some(from) = from_id else {
             return;
         };
