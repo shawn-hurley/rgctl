@@ -216,10 +216,31 @@ pub fn extract_def_use(
     node: Node,
     source: &[u8],
 ) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+    extract_def_use_inner(node, source, None)
+}
+
+/// Already evaluated child expressions keep their own CFG positions.
+pub(crate) fn extract_def_use_excluding(
+    node: Node,
+    source: &[u8],
+    excluded: &HashSet<usize>,
+) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+    extract_def_use_inner(node, source, Some(excluded))
+}
+
+fn extract_def_use_inner(
+    node: Node,
+    source: &[u8],
+    excluded: Option<&HashSet<usize>>,
+) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+    let root = node.id();
     let mut defined = HashSet::new();
     let mut used = HashSet::new();
     let mut stack = vec![(node, false, 0usize)];
     while let Some((node, is_def_target, depth)) = stack.pop() {
+        if node.id() != root && excluded.is_some_and(|nodes| nodes.contains(&node.id())) {
+            continue;
+        }
         collect_def_use_node(
             node,
             source,
@@ -481,6 +502,9 @@ fn collect_def_use_node<'a>(
         "assignment_expression" | "augmented_assignment_expression" => {
             if let Some(left) = node.child_by_field_name("left") {
                 collect_assignment_lhs(left, source, defined, used, depth, stack);
+                if kind == "augmented_assignment_expression" {
+                    stack.push((left, false, depth + 1));
+                }
             }
             if let Some(right) = node.child_by_field_name("right") {
                 stack.push((right, false, depth + 1));

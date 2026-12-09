@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallBinding, CallNamespace, LanguageSemantics};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 7,
+    version: 34,
     ..LanguageSemantics::new(
         "typescript",
         CallNamespace::Values,
@@ -31,93 +31,6 @@ pub(crate) fn call_binding(node: Node<'_>) -> CallBinding {
         "identifier" => CallBinding::Named,
         "member_expression" | "subscript_expression" => CallBinding::Receiver,
         _ => CallBinding::Unresolved,
-    }
-}
-
-/// Preserve source alias provenance before graph resolution. Lexical local
-/// bindings win over imports, including known local callable declarations.
-pub(crate) fn annotate_import_call(
-    call: Node<'_>,
-    source: &[u8],
-    index: &rgctl_plugin_api::ImportCallIndex<'_>,
-    values: &rgctl_plugin_api::BindingVisibility<'_>,
-    relations: &mut [rgctl_plugin_api::Relation],
-) {
-    let constructing = call.kind() == "new_expression";
-    let Some(mut function) = call.child_by_field_name(if constructing {
-        "constructor"
-    } else {
-        "function"
-    }) else {
-        return;
-    };
-    if function.kind() == "instantiation_expression" {
-        let Some(inner) = function
-            .child_by_field_name("function")
-            .or_else(|| function.named_child(0))
-        else {
-            return;
-        };
-        function = inner;
-    }
-    let (local, member) = match function.kind() {
-        "identifier" => {
-            let Ok(local) = function.utf8_text(source) else {
-                return;
-            };
-            (local, None)
-        }
-        "member_expression" => {
-            let Some(object) = function.child_by_field_name("object") else {
-                return;
-            };
-            if object.kind() != "identifier" {
-                return;
-            }
-            let Some(property) = function.child_by_field_name("property") else {
-                return;
-            };
-            if property.kind() != "property_identifier" {
-                return;
-            }
-            let (Ok(local), Ok(member)) = (object.utf8_text(source), property.utf8_text(source))
-            else {
-                return;
-            };
-            (local, Some(member))
-        }
-        _ => return,
-    };
-    if values.binding_at(local, call.start_byte()).is_some() {
-        if constructing {
-            for relation in relations {
-                if relation.relation_type == rgctl_plugin_api::RelationType::Instantiates {
-                    relation.indirect_call = true;
-                    relation.call_binding = CallBinding::Unresolved;
-                    relation.import_call = None;
-                }
-            }
-        }
-        return;
-    }
-    let selected = index.select(local, member, call.start_byte() as u32);
-    for relation in relations {
-        if relation.relation_type
-            == if constructing {
-                rgctl_plugin_api::RelationType::Instantiates
-            } else {
-                rgctl_plugin_api::RelationType::Calls
-            }
-        {
-            relation.import_call = if relation.indirect_call {
-                None
-            } else {
-                selected.clone().map(Box::new)
-            };
-            if relation.import_call.is_some() {
-                relation.call_binding = CallBinding::Qualified;
-            }
-        }
     }
 }
 
@@ -160,7 +73,15 @@ impl<'a> NamespaceCalls<'a> {
         let Ok(owner) = object.utf8_text(source) else {
             return;
         };
-        if !self.names.contains(owner) || values.binding_at(owner, call.start_byte()).is_some() {
+        if !self.names.contains(owner)
+            || values
+                .binding_at(owner, call.start_byte())
+                .is_some_and(|binding| {
+                    // A declared function and namespace merge in the value space.
+                    // Parameters and ordinary values still mask the namespace.
+                    !binding.function_declaration || !binding.callable
+                })
+        {
             return;
         }
         let Some(property) = function.child_by_field_name("property") else {

@@ -48,6 +48,7 @@ pub(super) struct Import {
     pub(super) module: String,
     pub(super) name: Option<String>,
     scope: OperandSpan,
+    pub(super) binding: Option<OperandSpan>,
 }
 fn unquote(s: &str) -> Option<String> {
     let s = s.trim();
@@ -55,6 +56,9 @@ fn unquote(s: &str) -> Option<String> {
         return None;
     }
     Some(s.trim_matches(['\'', '"', '`']).into())
+}
+fn ecmascript_specifier(s: &str) -> Option<String> {
+    rgctl_plugin_helpers::ecmascript::module_string_value(s.trim())
 }
 pub(super) fn imports(
     root: Node<'_>,
@@ -73,10 +77,15 @@ pub(super) fn imports(
             break;
         }
         if matches!(language, "javascript" | "typescript") && n.kind() == "import_statement" {
+            if n.children(&mut n.walk())
+                .any(|child| child.kind() == "type")
+            {
+                continue;
+            }
             if let Some(module) = n
                 .child_by_field_name("source")
                 .and_then(|s| s.utf8_text(source).ok())
-                .and_then(unquote)
+                .and_then(ecmascript_specifier)
             {
                 let mut work: Vec<_> = environment_children(n).collect();
                 while let Some(part) = work.pop() {
@@ -85,6 +94,12 @@ pub(super) fn imports(
                         break;
                     }
                     if part.kind() == "import_specifier" {
+                        if part
+                            .children(&mut part.walk())
+                            .any(|child| child.kind() == "type")
+                        {
+                            continue;
+                        }
                         if let Some(name) = part.child_by_field_name("name") {
                             let alias = part.child_by_field_name("alias").unwrap_or(name);
                             out.push(Import {
@@ -92,6 +107,7 @@ pub(super) fn imports(
                                 module: module.clone(),
                                 name: Some(name.utf8_text(source)?.into()),
                                 scope: root_span,
+                                binding: None,
                             });
                         }
                     } else if part.kind() == "namespace_import" {
@@ -101,6 +117,7 @@ pub(super) fn imports(
                                 module: module.clone(),
                                 name: None,
                                 scope: root_span,
+                                binding: None,
                             });
                         }
                     } else if part.kind() == "import_clause" {
@@ -111,6 +128,7 @@ pub(super) fn imports(
                                     module: module.clone(),
                                     name: Some("default".into()),
                                     scope: root_span,
+                                    binding: None,
                                 });
                             } else {
                                 work.push(child);
@@ -120,6 +138,42 @@ pub(super) fn imports(
                         work.extend(environment_children(part));
                     }
                 }
+            }
+        } else if matches!(language, "javascript" | "typescript")
+            && n.kind() == "variable_declarator"
+        {
+            if let (Some(name), Some(value)) = (
+                n.child_by_field_name("name"),
+                n.child_by_field_name("value"),
+            ) && name.kind() == "identifier"
+                && n.parent()
+                    .and_then(|declaration| declaration.child_by_field_name("kind"))
+                    .and_then(|kind| kind.utf8_text(source).ok())
+                    == Some("const")
+                && value.kind() == "await_expression"
+                && let Some(call) = value
+                    .named_child(0)
+                    .filter(|call| call.kind() == "call_expression")
+                && call
+                    .child_by_field_name("function")
+                    .is_some_and(|callee| callee.kind() == "import")
+                && let Some(module) = call
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+                    .filter(|argument| argument.kind() == "string")
+                    .and_then(|argument| argument.utf8_text(source).ok())
+                    .and_then(ecmascript_specifier)
+            {
+                out.push(Import {
+                    local: name.utf8_text(source)?.into(),
+                    module,
+                    name: None,
+                    scope: OperandSpan {
+                        start: span(n)?.end,
+                        end: scopes.scope(name, false).0.end,
+                    },
+                    binding: Some(span(name)?),
+                });
             }
         } else if language == "python"
             && matches!(n.kind(), "import_from_statement" | "import_statement")
@@ -139,6 +193,7 @@ pub(super) fn imports(
                     module: from.unwrap_or(text).into(),
                     name: from.map(|_| text.into()),
                     scope,
+                    binding: None,
                 });
             }
         } else if language == "go" && n.kind() == "import_spec" {
@@ -159,6 +214,7 @@ pub(super) fn imports(
                         module,
                         name: None,
                         scope: root_span,
+                        binding: None,
                     });
                 }
             }
@@ -259,18 +315,9 @@ fn candidates(from: &EnvironmentModule, module: &str, index: &ModuleIndex) -> Ve
     }
     let mut names = Vec::new();
     if matches!(&*from.language, "javascript" | "typescript") {
-        if !module.starts_with('.') {
-            return Vec::new();
-        }
-        let path = normalized(&parent.join(module));
-        names.push(path.clone());
-        for suffix in ["js", "jsx", "ts", "tsx"] {
-            names.push(format!("{path}.{suffix}"));
-            names.push(format!("{path}/index.{suffix}"));
-        }
-        if path.ends_with(".js") {
-            names.push(format!("{}.ts", path.trim_end_matches(".js")));
-        }
+        return rgctl_plugin_helpers::ecmascript_module_resolution::EcmaModuleResolver::resolve_source_only(
+            &from.path, module, from.language == "typescript", &|path| index.paths.contains_key(path)
+        ).and_then(|path| index.paths.get(&path).cloned()).unwrap_or_default();
     } else if from.language == "python" {
         let dots = module.chars().take_while(|&c| c == '.').count();
         let mut base = if dots > 0 {
@@ -303,10 +350,32 @@ fn candidates(from: &EnvironmentModule, module: &str, index: &ModuleIndex) -> Ve
     result
 }
 /// Join already indexed source modules without reparsing or filesystem access.
-/// Unknown external packages/exports remain diagnostics, never a successful negative.
-pub fn link_environment_modules(
+/// Without host context, JavaScript uses conservative registered-source relative
+/// selection and cannot resolve package configuration. Use the resolver variant
+/// for native module/package semantics. Unknown imports remain diagnostics.
+pub fn link_environment_modules(files: Vec<EnvironmentModule>, limit: usize) -> EnvironmentFacts {
+    link_modules(
+        files,
+        limit,
+        None::<fn(&EnvironmentModule, &str) -> Option<String>>,
+    )
+}
+
+/// Link source modules using canonical host selections prepared by the caller.
+/// The callback is consulted once per importing module/specifier; only indexed
+/// source paths can supply values. Linking itself performs no filesystem access.
+pub fn link_environment_modules_with_resolver(
+    files: Vec<EnvironmentModule>,
+    limit: usize,
+    resolve: impl FnMut(&EnvironmentModule, &str) -> Option<String>,
+) -> EnvironmentFacts {
+    link_modules(files, limit, Some(resolve))
+}
+
+fn link_modules(
     mut files: Vec<EnvironmentModule>,
     limit: usize,
+    mut resolve: Option<impl FnMut(&EnvironmentModule, &str) -> Option<String>>,
 ) -> EnvironmentFacts {
     let mut out = EnvironmentFacts::default();
     let mut checks = 0usize;
@@ -384,7 +453,20 @@ pub fn link_environment_modules(
             let mut matched = false;
             let modules = resolved_modules
                 .entry((from_index, read.module.clone()))
-                .or_insert_with(|| candidates(from, &read.module, &index).into_iter().collect());
+                .or_insert_with(|| {
+                    if matches!(from.language.as_str(), "javascript" | "typescript")
+                        && let Some(resolve) = resolve.as_mut()
+                    {
+                        resolve(from, &read.module)
+                            .and_then(|path| index.paths.get(&path))
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect()
+                    } else {
+                        candidates(from, &read.module, &index).into_iter().collect()
+                    }
+                });
             // Name lookup first avoids scanning every export for every read.
             for &(i, j) in exports.get(&read.name).into_iter().flatten() {
                 if checks >= limit {

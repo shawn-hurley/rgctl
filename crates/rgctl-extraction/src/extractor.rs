@@ -291,10 +291,10 @@ impl Extractor {
                 plugin.language_id(),
                 "javascript" | "typescript" | "python" | "dart"
             ) && let Some(namespace) = extracted.file_namespace.as_deref()
-                && let Some(symbol) = extracted
-                    .symbols
-                    .iter_mut()
-                    .find(|symbol| symbol.import_binding.is_none())
+                && let Some(symbol) = extracted.symbols.iter_mut().find(|symbol| {
+                    symbol.symbol_type != rgctl_plugin_api::SymbolType::Import
+                        || symbol.import_binding.is_none()
+                })
             {
                 // Carry the existing per-file qualification context once, not
                 // one duplicate namespace allocation for every declaration.
@@ -442,6 +442,9 @@ impl Extractor {
             .filter_map(|r| r.standard_call.as_deref())
         {
             builder.register_standard_callable(call.callable);
+            if let rgctl_plugin_api::StandardCallRole::BuiltinCallback { target } = call.role {
+                builder.register_standard_callable(target);
+            }
         }
         builder.begin_file_batch(&extraction.path);
         if let Ok(plugin) = self

@@ -164,8 +164,14 @@ macro_rules! predicate_case {
     };
 }
 predicate_case!(predicate_rust, 0);
-predicate_case!(predicate_javascript, 1);
-predicate_case!(predicate_typescript, 2);
+// Contract: [F1](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f1)
+// Layer: native CFG/PDG and backward slicing. A local definition reaches its
+// predicate and slice; this does not cover every branch or source target.
+predicate_case!(f1_javascript_predicate_definition_and_backward_slice, 1);
+// Contract: [F1](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f1)
+// Layer: native CFG/PDG and backward slicing. A local definition reaches its
+// predicate and slice; this does not cover every branch or source target.
+predicate_case!(f1_typescript_predicate_definition_and_backward_slice, 2);
 predicate_case!(predicate_python, 3);
 predicate_case!(predicate_go, 4);
 predicate_case!(predicate_java, 5);

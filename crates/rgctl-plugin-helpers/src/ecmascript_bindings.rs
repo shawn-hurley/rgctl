@@ -3,6 +3,24 @@ use rgctl_plugin_api::LexicalCallTargets;
 use tree_sitter::Node;
 
 pub fn observe<'s>(node: Node<'_>, source: &'s [u8], bindings: &mut LexicalCallTargets<'s>) {
+    bindings.set_name_normalizer(|name| {
+        crate::ecmascript::identifier_name(name).unwrap_or(std::borrow::Cow::Borrowed(name))
+    });
+    if node.kind() == "program" {
+        let mut cursor = node.walk();
+        if node
+            .named_children(&mut cursor)
+            .any(|child| matches!(child.kind(), "import_statement" | "export_statement"))
+        {
+            bindings.redirect_unbound_calls_in_range(node.start_byte(), node.end_byte());
+        }
+    }
+    if node.kind() == "class" {
+        if let Some(name) = node.child_by_field_name("name") {
+            bindings.bind_value_in_range(name, node, source, node.start_byte(), node.end_byte());
+        }
+        return;
+    }
     if matches!(
         node.kind(),
         "class_declaration" | "abstract_class_declaration"

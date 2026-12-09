@@ -1,8 +1,8 @@
 //! Bounded possible-value origins through native local and invocation transfers.
 //! Resolution inputs use canonical IDs; the solver never parses or matches names.
 use crate::call_bindings::{
-    BindingDiagnostic, BindingSource, CallBindings, CallRef, InvocationTarget, ReceiverSupply,
-    TransferKind, ValueRef,
+    BindingDiagnostic, BindingSource, CallBindings, CallRef, DefaultEvaluation, ImplicitValue,
+    InvocationTarget, ReceiverSupply, TransferKind, ValueRef, ValueTransfer,
 };
 use crate::environment::{EnvironmentBinding, EnvironmentDiagnostic, EnvironmentFacts};
 use crate::interprocedural_cfg::InterproceduralCfgAccess;
@@ -23,6 +23,12 @@ mod tests;
 mod callable_origins;
 #[path = "deferred_origins.rs"]
 mod deferred_origins;
+#[path = "ecmascript_origins.rs"]
+mod ecmascript_origins;
+#[path = "invocation_origins.rs"]
+mod invocation_origins;
+#[path = "standard_origins.rs"]
+mod standard_origins;
 use callable_origins::CallableState;
 pub use callable_origins::{CallableCandidate, CallableValue, OriginRequirement};
 
@@ -41,6 +47,8 @@ pub struct OriginId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OriginSeed {
     /// Native producer (allocation or another explicitly modeled source).
+    /// For output-only derived origins, the matching DerivedAllocation record
+    /// instead identifies this value as provenance of the parent allocation.
     pub value: ValueRef,
     /// Canonical possible type from graph resolution, or no nominal type for an
     /// opaque aggregate identity. Missing type never selects a member target.
@@ -126,6 +134,17 @@ pub struct OriginTransfer {
     /// Native transfer provenance.
     pub cause: OriginTransferCause,
 }
+/// One actual selected-invocation binding, including sources without tokens.
+///
+/// This is binding evidence, not a claim that origin propagation modeled the
+/// transfer completely. Existing partial/implicit diagnostics still apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvocationValueTransfer {
+    /// Originating invocation and its selected callee/receiver convention.
+    pub target: InvocationTarget,
+    /// Actual argument, receiver, default, membership or result binding.
+    pub transfer: ValueTransfer,
+}
 /// Explicit context policy; this query retains all possible caller alternatives.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum OriginContextPolicy {
@@ -202,7 +221,7 @@ pub struct OriginLimits {
     pub max_member_candidates: usize,
     /// Maximum origin facts plus receiver evidence; also bounds seed/diagnostic pools.
     pub max_facts: usize,
-    /// Maximum emitted value transfer records.
+    /// Maximum records in each origin-transfer and invocation-observation pool.
     pub max_transfers: usize,
     /// Maximum worklist/edge/candidate processing steps.
     pub max_steps: usize,
@@ -222,11 +241,33 @@ impl Default for OriginLimits {
         }
     }
 }
+/// A library-created allocation with no source-valued right-hand side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DerivedAllocationRole {
+    /// Fresh array installed in an AggregateError instance's errors property.
+    AggregateErrorErrors,
+}
+/// Provenance of an allocation whose identity differs from its native producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedAllocation {
+    /// Dense origin identity of the hidden allocation.
+    pub origin: OriginId,
+    /// Origin of the owning library allocation.
+    pub parent: OriginId,
+    /// Real API result providing allocation provenance, not the inner value.
+    pub producer: ValueRef,
+    /// Semantic allocation role.
+    pub role: DerivedAllocationRole,
+}
 /// Query-local possible origins and derived receiver targets. Never a safety verdict.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OriginAnalysis {
     /// Seed origins, indexed by OriginId.
     pub seeds: Vec<OriginSeed>,
+    /// Hidden allocations. Their seed value records provenance rather than a
+    /// claim that evaluating that value produces the inner allocation.
+    #[serde(default)]
+    pub derived_allocations: Vec<DerivedAllocation>,
     /// Nonempty origin sets, sorted by canonical callable and expression ID.
     pub values: Vec<ValueOrigins>,
     /// Receiver-supported possible calls, including origin provenance.
@@ -241,6 +282,10 @@ pub struct OriginAnalysis {
     pub construction_evidence: Vec<ConstructionEvidence>,
     /// Native value-transfer explanations.
     pub transfers: Vec<OriginTransfer>,
+    /// Invocation-qualified bindings, including implicit and partial transfers.
+    /// This view does not add direct targets or fabricate source invocations.
+    #[serde(default)]
+    pub invocation_transfers: Vec<InvocationValueTransfer>,
     /// Partial/unknown/limit evidence.
     pub diagnostics: Vec<OriginDiagnostic>,
     /// Caller contexts are explicitly merged in this first conservative solver.
@@ -420,8 +465,11 @@ impl OriginAnalysis {
         }
         let mut ordered_targets = targets.to_vec();
         ordered_targets.sort_by_key(|t| target_key(*t));
+        query.prepare_invocations(&ordered_targets);
         for target in ordered_targets {
-            query.target(target);
+            if !query.defer_bound_source_target(target) {
+                query.target(target);
+            }
             if query.limited {
                 break;
             }
@@ -441,7 +489,44 @@ impl OriginAnalysis {
             query.seed(seed);
         }
         query.run();
-        query.finish()
+        let mut result = query.finish();
+        // Local RD intentionally reports external names as unbound. At this
+        // composition layer an exact environment producer may already supply
+        // that read; preserve every other local/environment coverage diagnostic.
+        if !result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic, OriginDiagnostic::LimitReached))
+        {
+            let covered: HashSet<_> = environment
+                .transfers
+                .iter()
+                .filter(|transfer| {
+                    !result.origins(transfer.from).is_empty()
+                        && !result.origins(transfer.to).is_empty()
+                })
+                .map(|transfer| transfer.to)
+                .chain(
+                    environment
+                        .callables
+                        .iter()
+                        .map(|callable| callable.value)
+                        .filter(|&value| !result.origins(value).is_empty()),
+                )
+                .collect();
+            result.diagnostics.retain(|diagnostic| {
+                !matches!(diagnostic,
+                    OriginDiagnostic::Local {
+                        function,
+                        diagnostic: LocalFlowDiagnostic::UnboundRead(expression),
+                    } if covered.contains(&ValueRef {
+                        function: *function,
+                        expression: *expression,
+                    })
+                )
+            });
+        }
+        result
     }
 }
 fn receiver_key(receiver: ReceiverSupply) -> (u8, Uuid, u32) {
@@ -461,6 +546,46 @@ fn target_key(target: InvocationTarget) -> (Uuid, u32, Uuid, (u8, Uuid, u32)) {
         receiver_key(target.receiver),
     )
 }
+// Private ordering/deduplication keys avoid broadening the public binding types.
+type ValueTransferKey = ((u8, Uuid, u32), Uuid, u32, (u8, u32, bool, bool));
+fn value_transfer_key(transfer: ValueTransfer) -> ValueTransferKey {
+    let from = match transfer.from {
+        BindingSource::Expression(value) => (0, value.function, value.expression.0),
+        BindingSource::Implicit(value) => (
+            1,
+            Uuid::nil(),
+            match value {
+                ImplicitValue::Undefined => 0,
+                ImplicitValue::None => 1,
+                ImplicitValue::EmptyRest => 2,
+                ImplicitValue::EmptyKeywords => 3,
+                ImplicitValue::Unknown => 4,
+            },
+        ),
+    };
+    let kind = match transfer.kind {
+        TransferKind::ActualToFormal => (0, 0, false, false),
+        TransferKind::ReceiverToFormal => (1, 0, false, false),
+        TransferKind::DefaultToFormal {
+            evaluation,
+            conditional,
+        } => (
+            2,
+            0,
+            evaluation == DefaultEvaluation::Invocation,
+            conditional,
+        ),
+        TransferKind::RestElement { index } => (3, index, false, false),
+        TransferKind::RestSpread => (4, 0, false, false),
+        TransferKind::KeywordElement { name } => (5, name.0, false, false),
+        TransferKind::KeywordSpread => (6, 0, false, false),
+        TransferKind::PossibleSpreadToFormal => (7, 0, false, false),
+        TransferKind::ImplicitToFormal => (8, 0, false, false),
+        TransferKind::ReturnToResult { position } => (9, position, false, false),
+        TransferKind::FallthroughToResult => (10, 0, false, false),
+    };
+    (from, transfer.to.function, transfer.to.expression.0, kind)
+}
 struct Query<'a, C: InterproceduralCfgAccess + ?Sized> {
     icfg: &'a C,
     bindings: CallBindings<'a, C>,
@@ -478,13 +603,19 @@ struct Query<'a, C: InterproceduralCfgAccess + ?Sized> {
     facts: HashMap<ValueRef, HashSet<OriginId>>,
     queue: VecDeque<(ValueRef, OriginId)>,
     seed_ids: HashMap<OriginSeed, OriginId>,
+    derived_ids: HashMap<(OriginId, DerivedAllocationRole), OriginId>,
+    derived_index: HashMap<OriginId, usize>,
     callables: CallableState,
+    ecmascript: HashMap<Uuid, ecmascript_origins::ImplicitBindings>,
     deferred: deferred_origins::DeferredState,
+    standard: standard_origins::StandardState,
+    invocation: invocation_origins::InvocationState,
     lookup: LookupState,
     field_names: HashMap<String, u32>,
     field_accesses: HashMap<ValueRef, Vec<FieldAccess>>,
     field_stores: HashMap<(OriginId, MemoryMember), HashSet<ValueRef>>,
     field_loads: HashMap<(OriginId, MemoryMember), HashSet<ValueRef>>,
+    field_origins: HashMap<(OriginId, MemoryMember), HashSet<OriginId>>,
     field_access_count: usize,
     field_slot_count: usize,
     fact_count: usize,
@@ -499,6 +630,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             limits,
             output: OriginAnalysis {
                 seeds: vec![],
+                derived_allocations: vec![],
                 values: vec![],
                 receiver_targets: vec![],
                 callable_values: vec![],
@@ -506,6 +638,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
                 constructor_values: vec![],
                 construction_evidence: vec![],
                 transfers: vec![],
+                invocation_transfers: vec![],
                 diagnostics: vec![],
                 context_policy: OriginContextPolicy::MergedPossibleOrigins,
             },
@@ -521,13 +654,19 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             facts: HashMap::new(),
             queue: VecDeque::new(),
             seed_ids: HashMap::new(),
+            derived_ids: HashMap::new(),
+            derived_index: HashMap::new(),
             callables: CallableState::default(),
+            ecmascript: HashMap::new(),
             deferred: deferred_origins::DeferredState::default(),
+            standard: standard_origins::StandardState::default(),
+            invocation: invocation_origins::InvocationState::default(),
             lookup: LookupState::default(),
             field_names: HashMap::new(),
             field_accesses: HashMap::new(),
             field_stores: HashMap::new(),
             field_loads: HashMap::new(),
+            field_origins: HashMap::new(),
             field_access_count: 0,
             field_slot_count: 0,
             fact_count: 0,
@@ -638,7 +777,10 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
                     });
             }
         }
+        self.register_ecmascript(function);
+        self.register_dense_arrays(function);
         self.register_callable_calls(function);
+        self.register_standard_callable_values(function);
         self.register_lookups(function);
         self.register_fields(function);
         self.register_deferred(function);
@@ -694,6 +836,59 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
         self.output.seeds.push(seed);
         self.fact(seed.value, origin);
     }
+    /// Ordinary seed values describe runtime producers; derived seed values
+    /// describe provenance only and must never be classified through that value.
+    fn ordinary_origin_value(&self, origin: OriginId) -> Option<ValueRef> {
+        (!self.derived_index.contains_key(&origin))
+            .then(|| {
+                self.output
+                    .seeds
+                    .get(origin.0 as usize)
+                    .map(|seed| seed.value)
+            })
+            .flatten()
+    }
+    fn derived_array_origin(&self, origin: OriginId) -> bool {
+        self.derived_index.contains_key(&origin)
+    }
+    fn derived_allocation(
+        &mut self,
+        parent: OriginId,
+        producer: ValueRef,
+        role: DerivedAllocationRole,
+    ) -> Option<OriginId> {
+        if self.limited {
+            return None;
+        }
+        if let Some(&origin) = self.derived_ids.get(&(parent, role)) {
+            return Some(origin);
+        }
+        if !self.step() || self.output.seeds.len() >= self.limits.max_facts {
+            self.limit();
+            return None;
+        }
+        let Ok(index) = u32::try_from(self.output.seeds.len()) else {
+            self.limit();
+            return None;
+        };
+        let origin = OriginId(index);
+        // Insert metadata and seed atomically after all budget checks. Do not
+        // index this seed in seed_ids or attach it to its outer native producer.
+        self.derived_ids.insert((parent, role), origin);
+        self.derived_index
+            .insert(origin, self.output.derived_allocations.len());
+        self.output.derived_allocations.push(DerivedAllocation {
+            origin,
+            parent,
+            producer,
+            role,
+        });
+        self.output.seeds.push(OriginSeed {
+            value: producer,
+            type_id: None,
+        });
+        Some(origin)
+    }
     fn fact(&mut self, value: ValueRef, origin: OriginId) {
         if self.limited || self.facts.get(&value).is_some_and(|s| s.contains(&origin)) {
             return;
@@ -723,6 +918,9 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             }));
             return;
         }
+        if let OriginTransferCause::Element { container, .. } = cause {
+            self.observe_array_element(from, to, container);
+        }
         self.output
             .transfers
             .push(OriginTransfer { from, to, cause });
@@ -748,6 +946,14 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
         if self.targets.contains(&target) || self.limited {
             return;
         }
+        match self.effective_construction_capability(target) {
+            Some(false) => {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return;
+            }
+            None => self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call)),
+            Some(true) => {}
+        }
         if self.targets.len() >= self.limits.max_targets {
             self.limit();
             return;
@@ -755,6 +961,9 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
         self.targets.insert(target);
         self.bound_calls.insert(target.call);
         self.load(target.call.caller);
+        if self.standard_invocation(target) || self.standard_library_call(target) {
+            return;
+        }
         self.load(target.callee);
         if let ReceiverSupply::BoundValue(value) = target.receiver {
             self.load(value.function);
@@ -762,8 +971,15 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
         if self.limited {
             return;
         }
+        self.bind_ecmascript(target);
         self.bind_yields(target);
-        let Ok(binding) = self.bindings.bind_invocation(target) else {
+        let adapted = self.invocation.actuals.get(&target).cloned();
+        let binding = if let Some(ref actuals) = adapted {
+            self.bindings.bind_adapted_invocation(target, actuals)
+        } else {
+            self.bindings.bind_invocation(target)
+        };
+        let Ok(binding) = binding else {
             self.diagnostic(OriginDiagnostic::BindingError(target));
             return;
         };
@@ -772,11 +988,21 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             .slice(self.bindings.diagnostics())
             .unwrap_or(&[])
             .to_vec();
-        let transfers = binding
+        let mut transfers = binding
             .transfers
             .slice(self.bindings.transfers())
             .unwrap_or(&[])
             .to_vec();
+        if self.opaque_callable_arguments(target) {
+            transfers.retain(|transfer| {
+                matches!(
+                    transfer.kind,
+                    TransferKind::ReceiverToFormal
+                        | TransferKind::ReturnToResult { .. }
+                        | TransferKind::FallthroughToResult
+                )
+            });
+        }
         for diagnostic in diagnostics {
             self.diagnostic(OriginDiagnostic::Binding { target, diagnostic });
         }
@@ -788,12 +1014,26 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             .icfg
             .get_cfg(target.callee)
             .is_some_and(|cfg| cfg.operands.returns.iter().all(|r| r.values.len <= 1));
+        // Each target is bound once. Keep deduplication local to its binding,
+        // preserving the original propagation order and its step accounting.
+        let mut observed = HashSet::new();
         for transfer in transfers {
             if !self.step() {
                 break;
             }
             if generator && matches!(transfer.kind, TransferKind::ReturnToResult { .. }) {
+                // Terminal generator values are handled by the deferred reader
+                // path, not an ordinary result binding at generator creation.
                 continue;
+            }
+            if observed.insert(value_transfer_key(transfer)) {
+                if self.output.invocation_transfers.len() >= self.limits.max_transfers {
+                    self.limit();
+                    break;
+                }
+                self.output
+                    .invocation_transfers
+                    .push(InvocationValueTransfer { target, transfer });
             }
             if let TransferKind::ReturnToResult { position } = transfer.kind
                 && !scalar_return
@@ -879,7 +1119,11 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
         }
     }
     fn run(&mut self) {
-        while let Some((value, origin)) = self.queue.pop_front() {
+        loop {
+            self.drain_array_element_copies();
+            let Some((value, origin)) = self.queue.pop_front() else {
+                break;
+            };
             if !self.step() {
                 break;
             }
@@ -893,6 +1137,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             self.deferred_fact(value, origin);
             self.callable_fact(value, origin);
             self.lookup_fact(value, origin);
+            self.standard_fact(value, origin);
             let accesses = self.field_accesses.get(&value).cloned().unwrap_or_default();
             for access in accesses {
                 self.bind_field(access, origin)
@@ -936,6 +1181,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
         }
     }
     fn finish(mut self) -> OriginAnalysis {
+        self.finish_array_callbacks();
         if !self.limited {
             let mut functions: Vec<_> = self.loaded.iter().copied().collect();
             functions.sort();
@@ -996,6 +1242,13 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
                 e.to.expression.0,
             )
         });
+        self.output.invocation_transfers.sort_by_key(|observation| {
+            (
+                target_key(observation.target),
+                value_transfer_key(observation.transfer),
+            )
+        });
+        self.output.invocation_transfers.dedup();
         self.output
     }
 }
@@ -1006,6 +1259,8 @@ enum MemoryMember {
     Element,
     Yielded,
     GeneratorReturn,
+    /// Opaque retention slot; source fields/elements cannot alias this member.
+    WeakTarget,
 }
 #[derive(Debug, Clone, Copy)]
 struct FieldAccess {
@@ -1174,6 +1429,39 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             self.bind_field(access, origin)
         }
     }
+    fn store_field_origin(&mut self, object: OriginId, member: MemoryMember, origin: OriginId) {
+        if !self.step()
+            || self
+                .field_origins
+                .get(&(object, member))
+                .is_some_and(|s| s.contains(&origin))
+        {
+            return;
+        }
+        if self.field_slot_count >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.field_origins
+            .entry((object, member))
+            .or_default()
+            .insert(origin);
+        self.field_slot_count += 1;
+        let mut reads: Vec<_> = self
+            .field_loads
+            .get(&(object, member))
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        reads.sort_by_key(|v| (v.function, v.expression.0));
+        for read in reads {
+            if !self.step() {
+                break;
+            }
+            self.fact(read, origin);
+        }
+    }
     fn bind_field(&mut self, access: FieldAccess, object: OriginId) {
         if !self.step() {
             return;
@@ -1193,6 +1481,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 return;
             }
             self.field_slot_count += 1;
+            self.standard_member_stored(object, access.member, access.value);
             let mut reads: Vec<_> = self
                 .field_loads
                 .get(&key)
@@ -1205,6 +1494,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 if !self.step() {
                     break;
                 }
+                if access.member == MemoryMember::WeakTarget {
+                    self.weak_target_return(access.value, read);
+                    continue;
+                }
                 self.edge(
                     access.value,
                     read,
@@ -1216,6 +1509,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                                 terminal: access.member == MemoryMember::GeneratorReturn,
                             }
                         }
+                        MemoryMember::WeakTarget => continue,
                         MemoryMember::Field(_) => OriginTransferCause::Field { object, read },
                         MemoryMember::Element => OriginTransferCause::Element {
                             container: object,
@@ -1238,6 +1532,20 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 return;
             }
             self.field_slot_count += 1;
+            let mut origins: Vec<_> = self
+                .field_origins
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            origins.sort_by_key(|origin| origin.0);
+            for origin in origins {
+                if !self.step() {
+                    break;
+                }
+                self.fact(access.value, origin);
+            }
             let mut writes: Vec<_> = self
                 .field_stores
                 .get(&key)
@@ -1250,6 +1558,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 if !self.step() {
                     break;
                 }
+                if access.member == MemoryMember::WeakTarget {
+                    self.weak_target_return(write, access.value);
+                    continue;
+                }
                 self.edge(
                     write,
                     access.value,
@@ -1261,6 +1573,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                                 terminal: access.member == MemoryMember::GeneratorReturn,
                             }
                         }
+                        MemoryMember::WeakTarget => continue,
                         MemoryMember::Field(_) => OriginTransferCause::Field {
                             object,
                             read: access.value,

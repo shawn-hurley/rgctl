@@ -44,5 +44,9 @@ pub(super) fn discriminator(symbol: &Symbol) -> Option<String> {
             hash.update(&[0]);
         }
     }
+    // Preserve identities of existing non-CommonJS bindings.
+    if binding.commonjs {
+        hash.update(b"source-import-commonjs-loader-v1");
+    }
     Some(format!("source-import:{}", hash.finalize().to_hex()))
 }

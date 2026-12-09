@@ -17,6 +17,7 @@
 - **Streaming commits:** Emit symbols/relations file-by-file; avoid unbounded `Vec<Relation>` / whole-repo ASTs before commit (`rgctl-extraction` spill patterns).
 - **Clone hygiene:** Prefer `&[u8]` / `Cow` / borrows in tree-sitter walkers; `Vec::with_capacity` when sizes are known; no `unwrap()` in library paths.
 - **Code practices & review:** Hot-path code must satisfy **[PRACTICES.md](PRACTICES.md)** (P1–P15, normative) — when writing code *and* when auditing a diff. Every PR review on `rgctl` is governed by **[REVIEW.md](REVIEW.md)** (procedure, verdicts, evidence bar, report format).
+- **JS/TS correctness work:** Every source-agent assignment and review must use [SPEC_GRAPH_IMPLEMENTATION_GUIDE.md](crates/rgctl-lang-javascript/SPEC_GRAPH_IMPLEMENTATION_GUIDE.md), including work in shared crates. Extend the consolidated source facts, call selection, property semantics, host resolver and typed identity paths before adding another mechanism.
 - **Typed graph:** Respect `EdgeType` / node kinds; do not invent ad-hoc string edges for hot paths.
 - **Artifacts:** Session data lives in `{repo}/.rgctl/`. Warm caches invalidate wall-time claims.
 - **Constrained discover (opt-in):** Prefer `rgctl discover . --with-limits max-mem-mb=4096,threads=1` (or `RGCTL_WITH_LIMITS`) in containers / cgroups — do **not** change default desktop discover for memory. Soft RSS tripwire at ~95%; smaller spill sort-runs and stream channel when `max-mem-mb` is set. Container smoke: `./scripts/run-container-with-limits-smoke.sh` (`tests/Containerfile`, mounts `example/linux`).

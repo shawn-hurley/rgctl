@@ -1,0 +1,2440 @@
+//! Query-local summaries for canonical, resolver-selected ECMAScript APIs.
+use super::*;
+use crate::hash_maps::{FxHashMap, FxHashSet};
+use rgctl_plugin_api::StandardCallable;
+use std::sync::{Arc, OnceLock};
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ArrayResult {
+    MappedElements,
+    OriginalElements,
+    OriginalValue,
+    Scalar,
+    Reduce,
+    ReduceRight,
+    Sort,
+    Sorted,
+    Flat,
+    FlatMappedElements,
+    ConstructedElements,
+    OfElements,
+    FromElements,
+    Grouping,
+    ElementValue,
+    CopiedElements,
+    MutatedReceiver,
+    FilledReceiver,
+}
+fn array_result(api: StandardCallable) -> Option<ArrayResult> {
+    static POLICIES: OnceLock<Vec<(StandardCallable, ArrayResult)>> = OnceLock::new();
+    POLICIES
+        .get_or_init(|| {
+            let mut policies = vec![(StandardCallable::EcmaArrayMap, ArrayResult::MappedElements)];
+            for (name, result) in [
+                ("Array", ArrayResult::ConstructedElements),
+                ("Array.of", ArrayResult::OfElements),
+                ("Array.from", ArrayResult::FromElements),
+                ("Object.groupBy", ArrayResult::Grouping),
+                ("Map.groupBy", ArrayResult::Grouping),
+                ("Array.prototype.at", ArrayResult::ElementValue),
+                ("Array.prototype.slice", ArrayResult::CopiedElements),
+                ("Array.prototype.pop", ArrayResult::ElementValue),
+                ("Array.prototype.shift", ArrayResult::ElementValue),
+                ("Array.prototype.splice", ArrayResult::CopiedElements),
+                ("Array.prototype.reverse", ArrayResult::MutatedReceiver),
+                ("Array.prototype.copyWithin", ArrayResult::MutatedReceiver),
+                ("Array.prototype.fill", ArrayResult::FilledReceiver),
+                ("Array.prototype.reduce", ArrayResult::Reduce),
+                ("Array.prototype.reduceRight", ArrayResult::ReduceRight),
+                ("Array.prototype.sort", ArrayResult::Sort),
+                ("Array.prototype.toSorted", ArrayResult::Sorted),
+                ("Array.prototype.flat", ArrayResult::Flat),
+                ("Array.prototype.flatMap", ArrayResult::FlatMappedElements),
+                ("Array.prototype.filter", ArrayResult::OriginalElements),
+                ("Array.prototype.find", ArrayResult::OriginalValue),
+                ("Array.prototype.findLast", ArrayResult::OriginalValue),
+                ("Array.prototype.forEach", ArrayResult::Scalar),
+                ("Array.prototype.some", ArrayResult::Scalar),
+                ("Array.prototype.every", ArrayResult::Scalar),
+                ("Array.prototype.findIndex", ArrayResult::Scalar),
+                ("Array.prototype.findLastIndex", ArrayResult::Scalar),
+            ] {
+                policies.push((
+                    StandardCallable::from_qualified_name(name)
+                        .expect("fixed ECMAScript catalog identity"),
+                    result,
+                ));
+            }
+            policies
+        })
+        .iter()
+        .find_map(|&(id, result)| (id == api).then_some(result))
+}
+#[derive(Clone, Copy)]
+struct ArrayCallbackInvocation {
+    call: CallRef,
+    api: Uuid,
+    receiver: ValueRef,
+    result: ValueRef,
+    this_arg: Option<ValueRef>,
+    result_kind: ArrayResult,
+    initial: Option<ValueRef>,
+}
+/// Captured native operands of one factory alternative, shared by sparse
+/// subscriptions so a later receiver proof cannot read a different adapter's
+/// argument vector. This is invocation metadata, not a separate heap model.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ArrayFactoryInvocation {
+    target: InvocationTarget,
+    result_kind: ArrayResult,
+    result: ValueRef,
+    receiver: Option<ValueRef>,
+    args: Vec<ValueRef>,
+}
+#[derive(Clone)]
+struct ReductionBinding {
+    invocation: ArrayCallbackInvocation,
+    target: InvocationTarget,
+    accumulator: Option<ValueRef>,
+    element: Option<ValueRef>,
+    returns: Vec<ValueRef>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ElementCopyMode {
+    Direct,
+    FlattenOne,
+    /// Copy an ordinary named member between distinct native object cells.
+    Field(u32),
+    /// Copy elements into an explicitly derived origin, not its producer value.
+    Derived(u32),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ElementCopy {
+    result: ValueRef,
+    call: CallRef,
+    mode: ElementCopyMode,
+}
+impl ElementCopy {
+    fn key(self) -> (Uuid, u32, Uuid, u32, ElementCopyMode) {
+        (
+            self.result.function,
+            self.result.expression.0,
+            self.call.caller,
+            self.call.site.0,
+            self.mode,
+        )
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeakReferenceRole {
+    Construct,
+    Dereference,
+}
+fn weak_reference_role(api: StandardCallable) -> Option<WeakReferenceRole> {
+    static POLICIES: OnceLock<[(StandardCallable, WeakReferenceRole); 2]> = OnceLock::new();
+    POLICIES
+        .get_or_init(|| {
+            [
+                (
+                    StandardCallable::from_qualified_name("WeakRef")
+                        .expect("fixed ECMAScript catalog identity"),
+                    WeakReferenceRole::Construct,
+                ),
+                (
+                    StandardCallable::from_qualified_name("WeakRef.prototype.deref")
+                        .expect("fixed ECMAScript catalog identity"),
+                    WeakReferenceRole::Dereference,
+                ),
+            ]
+        })
+        .iter()
+        .find_map(|&(candidate, role)| (candidate == api).then_some(role))
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct WeakConstruction {
+    result: ValueRef,
+    call: CallRef,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FixedCallbackRole {
+    JsonReviver,
+}
+fn fixed_callback_role(api: StandardCallable) -> Option<FixedCallbackRole> {
+    static REVIVER: OnceLock<StandardCallable> = OnceLock::new();
+    (*REVIVER.get_or_init(|| {
+        StandardCallable::from_qualified_name("JSON.parse")
+            .expect("fixed ECMAScript catalog identity")
+    }) == api)
+        .then_some(FixedCallbackRole::JsonReviver)
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FixedCallbackInvocation {
+    call: CallRef,
+    result: ValueRef,
+    role: FixedCallbackRole,
+}
+struct CallbackOperands {
+    formals: Vec<FormalFact>,
+    returns: Vec<ValueRef>,
+    return_partial: bool,
+}
+type SummaryObservationKey = ((Uuid, u32, Uuid, (u8, Uuid, u32)), ValueTransferKey);
+#[derive(Default)]
+pub(super) struct StandardState {
+    callbacks_by_value: HashMap<ValueRef, Vec<ArrayCallbackInvocation>>,
+    element_copies: HashMap<ValueRef, Vec<ElementCopy>>,
+    copies_by_origin: HashMap<OriginId, Vec<ElementCopy>>,
+    copy_bindings: HashSet<(OriginId, ElementCopy)>,
+    copied_members: HashSet<(OriginId, ElementCopy, ValueRef)>,
+    pending_copies: VecDeque<(ElementCopy, ValueRef)>,
+    flatten_values: FxHashMap<ValueRef, Vec<ElementCopy>>,
+    flatten_bindings: FxHashSet<(ValueRef, ElementCopy)>,
+    flatten_evidence: FxHashSet<(OriginId, ValueRef, ElementCopy)>,
+    single_array_arguments: FxHashMap<ValueRef, Vec<ElementCopy>>,
+    single_array_bindings: FxHashSet<(ValueRef, ElementCopy)>,
+    single_array_evidence: FxHashSet<(OriginId, ValueRef, ElementCopy)>,
+    callbacks: HashSet<InvocationTarget>,
+    accepted_calls: HashSet<CallRef>,
+    reductions: HashMap<ValueRef, Vec<ReductionBinding>>,
+    reduction_evidence: HashSet<(OriginId, InvocationTarget)>,
+    element_receivers: HashMap<ValueRef, Vec<(ValueRef, InvocationTarget)>>,
+    element_formals: HashSet<(ValueRef, ValueRef, InvocationTarget)>,
+    elements: HashMap<(OriginId, ValueRef), Vec<InvocationTarget>>,
+    element_evidence: HashSet<(OriginId, ValueRef, InvocationTarget)>,
+    observations: HashSet<SummaryObservationKey>,
+    weak_constructors: FxHashMap<ValueRef, Vec<WeakConstruction>>,
+    weak_constructor_bindings: FxHashSet<(ValueRef, WeakConstruction)>,
+    weak_reads: FxHashMap<ValueRef, Vec<InvocationTarget>>,
+    weak_read_bindings: FxHashSet<(ValueRef, InvocationTarget)>,
+    fixed_callbacks: FxHashMap<ValueRef, Vec<FixedCallbackInvocation>>,
+    fixed_invocations: FxHashSet<(ValueRef, FixedCallbackInvocation)>,
+    fixed_bindings: FxHashSet<(OriginId, InvocationTarget, FixedCallbackRole, Option<usize>)>,
+    factories: FxHashMap<ValueRef, Vec<Arc<ArrayFactoryInvocation>>>,
+    factory_invocations: FxHashSet<Arc<ArrayFactoryInvocation>>,
+    factory_storage: FxHashSet<Arc<ArrayFactoryInvocation>>,
+    factory_arguments: usize,
+    factory_sources: FxHashMap<ValueRef, Vec<(Arc<ArrayFactoryInvocation>, CallableValue)>>,
+    factory_source_bindings: FxHashSet<(Arc<ArrayFactoryInvocation>, CallableValue)>,
+}
+impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
+    pub(super) fn standard_library_call(&mut self, target: InvocationTarget) -> bool {
+        static ERROR: OnceLock<StandardCallable> = OnceLock::new();
+        static AGGREGATE: OnceLock<StandardCallable> = OnceLock::new();
+        let Some(api) = self.icfg.call_graph().standard_callable(target.callee) else {
+            return false;
+        };
+        if api
+            == *ERROR.get_or_init(|| {
+                StandardCallable::from_qualified_name("Error")
+                    .expect("fixed ECMAScript catalog identity")
+            })
+        {
+            return self.standard_error_cause(target, false);
+        }
+        if api
+            == *AGGREGATE.get_or_init(|| {
+                StandardCallable::from_qualified_name("AggregateError")
+                    .expect("fixed ECMAScript catalog identity")
+            })
+        {
+            return self.standard_error_cause(target, true);
+        }
+        if let Some(role) = weak_reference_role(api) {
+            return self.standard_weak_reference(target, role);
+        }
+        if let Some(role) = fixed_callback_role(api) {
+            return self.standard_fixed_callback(target, role);
+        }
+        let Some(result_kind) = array_result(api) else {
+            return false;
+        };
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            self.diagnostic(OriginDiagnostic::InvalidCall(target.call));
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            self.diagnostic(OriginDiagnostic::InvalidCall(target.call));
+            return true;
+        };
+        if (call.kind != InvocationKind::Call
+            && !(result_kind == ArrayResult::ConstructedElements
+                && call.kind == InvocationKind::Construction))
+            || !matches!(
+                cfg.operands.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            )
+        {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let (receiver, args) = if let Some(adapted) = self.invocation.actuals.get(&target) {
+            if adapted.constructed && result_kind != ArrayResult::ConstructedElements {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return true;
+            }
+            (
+                adapted.receiver,
+                adapted
+                    .arguments
+                    .iter()
+                    .map(|&(v, _)| v)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            let args = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+            if args.iter().any(|arg| arg.kind != ArgumentKind::Positional) {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return true;
+            }
+            (
+                call.receiver.map(|expression| ValueRef {
+                    function: target.call.caller,
+                    expression,
+                }),
+                args.iter()
+                    .map(|arg| ValueRef {
+                        function: target.call.caller,
+                        expression: arg.value,
+                    })
+                    .collect(),
+            )
+        };
+        if matches!(
+            result_kind,
+            ArrayResult::OfElements | ArrayResult::FromElements
+        ) {
+            return self.standard_array_factory(Arc::new(ArrayFactoryInvocation {
+                target,
+                result_kind,
+                result,
+                receiver,
+                args,
+            }));
+        }
+        self.standard_array_policy(target, result_kind, result, receiver, &args)
+    }
+    fn standard_error_cause(&mut self, target: InvocationTarget, aggregate: bool) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            self.diagnostic(OriginDiagnostic::InvalidCall(target.call));
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            self.diagnostic(OriginDiagnostic::InvalidCall(target.call));
+            return true;
+        };
+        if !matches!(
+            cfg.operands.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) || !matches!(
+            call.kind,
+            InvocationKind::Call | InvocationKind::Construction
+        ) {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let option_index = if aggregate { 2 } else { 1 };
+        let (input, options) = if let Some(actuals) = self.invocation.actuals.get(&target) {
+            (
+                actuals.arguments.first().map(|&(value, _)| value),
+                actuals.arguments.get(option_index).map(|&(value, _)| value),
+            )
+        } else {
+            let arguments = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+            if arguments
+                .iter()
+                .any(|argument| argument.kind != ArgumentKind::Positional)
+            {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return true;
+            }
+            (
+                arguments.first().map(|argument| ValueRef {
+                    function: target.call.caller,
+                    expression: argument.value,
+                }),
+                arguments.get(option_index).map(|argument| ValueRef {
+                    function: target.call.caller,
+                    expression: argument.value,
+                }),
+            )
+        };
+        // Both call and construction create a distinct Error. This summary is
+        // conditional on normal message conversion/InstallErrorCause completion;
+        // native data cells do not execute inherited properties or accessors.
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        self.seed(OriginSeed {
+            value: result,
+            type_id: None,
+        });
+        if aggregate
+            && let Some(&parent) = self.seed_ids.get(&OriginSeed {
+                value: result,
+                type_id: None,
+            })
+        {
+            if let Some(inner) =
+                self.derived_allocation(parent, result, DerivedAllocationRole::AggregateErrorErrors)
+            {
+                let next = self.field_names.len() as u32;
+                let errors = *self.field_names.entry("errors".to_owned()).or_insert(next);
+                self.store_field_origin(parent, MemoryMember::Field(errors), inner);
+                if let Some(input) = input {
+                    let copy = ElementCopy {
+                        result,
+                        call: target.call,
+                        mode: ElementCopyMode::Derived(inner.0),
+                    };
+                    if !self
+                        .standard
+                        .element_copies
+                        .get(&input)
+                        .is_some_and(|copies| copies.contains(&copy))
+                    {
+                        if self.field_access_count >= self.limits.max_transfers {
+                            self.limit();
+                            return true;
+                        }
+                        self.field_access_count += 1;
+                        self.subscribe_array_copy(input, copy);
+                    }
+                }
+            }
+        }
+        if let Some(options) = options {
+            let next = self.field_names.len() as u32;
+            let cause = *self.field_names.entry("cause".to_owned()).or_insert(next);
+            let copy = ElementCopy {
+                result,
+                call: target.call,
+                mode: ElementCopyMode::Field(cause),
+            };
+            if !self
+                .standard
+                .element_copies
+                .get(&options)
+                .is_some_and(|copies| copies.contains(&copy))
+            {
+                if self.field_access_count >= self.limits.max_transfers {
+                    self.limit();
+                    return true;
+                }
+                self.field_access_count += 1;
+                self.subscribe_array_copy(options, copy);
+            }
+        }
+        true
+    }
+    fn standard_array_policy(
+        &mut self,
+        target: InvocationTarget,
+        result_kind: ArrayResult,
+        result: ValueRef,
+        receiver: Option<ValueRef>,
+        args: &[ValueRef],
+    ) -> bool {
+        if matches!(
+            result_kind,
+            ArrayResult::ConstructedElements | ArrayResult::OfElements
+        ) {
+            self.seed(OriginSeed {
+                value: result,
+                type_id: None,
+            });
+            if result_kind == ArrayResult::ConstructedElements && args.len() == 1 {
+                self.single_array_argument(
+                    args[0],
+                    ElementCopy {
+                        result,
+                        call: target.call,
+                        mode: ElementCopyMode::Direct,
+                    },
+                );
+            } else {
+                for &value in args {
+                    if !self.step() {
+                        break;
+                    }
+                    self.memory_access(result, MemoryMember::Element, value, true);
+                }
+            }
+            return true;
+        }
+        let receiver = if result_kind == ArrayResult::FromElements {
+            // Source iteration/Get hooks are not implied by Array brand or
+            // merged members. Preserve possible members with this qualification.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            args.first().copied()
+        } else if result_kind == ArrayResult::Grouping {
+            // Element/index roles are available independently of iteration
+            // protocols, key conversion and grouped-result storage.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            args.first().copied()
+        } else {
+            receiver
+        };
+        let Some(receiver) = receiver else {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        };
+        if matches!(
+            result_kind,
+            ArrayResult::ElementValue
+                | ArrayResult::CopiedElements
+                | ArrayResult::MutatedReceiver
+                | ArrayResult::FilledReceiver
+        ) && self
+            .icfg
+            .get_cfg(receiver.function)
+            .and_then(|cfg| cfg.operands.expressions.get(receiver.expression.0 as usize))
+            .is_some_and(|expression| expression.kind == ExpressionKind::Literal)
+        {
+            // ToObject cannot establish identity with the primitive source
+            // value, and nullish receivers fail before any element operation.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        // These intrinsic effects have no callback operand. Element is the
+        // existing merged-index may-flow cell, not a length/order/deletion model.
+        let mutator = match result_kind {
+            ArrayResult::ElementValue => {
+                self.memory_access(receiver, MemoryMember::Element, result, false);
+                true
+            }
+            ArrayResult::CopiedElements => {
+                self.seed(OriginSeed {
+                    value: result,
+                    type_id: None,
+                });
+                self.subscribe_array_copy(
+                    receiver,
+                    ElementCopy {
+                        result,
+                        call: target.call,
+                        mode: ElementCopyMode::Direct,
+                    },
+                );
+                true
+            }
+            ArrayResult::MutatedReceiver | ArrayResult::FilledReceiver => {
+                if result_kind == ArrayResult::FilledReceiver
+                    && let Some(&value) = args.first()
+                {
+                    self.memory_access(receiver, MemoryMember::Element, value, true);
+                }
+                self.edge(
+                    receiver,
+                    result,
+                    OriginTransferCause::Invocation {
+                        target,
+                        kind: TransferKind::ReturnToResult { position: 0 },
+                    },
+                );
+                true
+            }
+            _ => false,
+        };
+        if mutator {
+            return true;
+        }
+        let reduction = matches!(result_kind, ArrayResult::Reduce | ArrayResult::ReduceRight);
+        let invocation = ArrayCallbackInvocation {
+            call: target.call,
+            api: target.callee,
+            result_kind,
+            receiver,
+            result,
+            this_arg: if result_kind == ArrayResult::FromElements {
+                args.get(2).copied()
+            } else if reduction
+                || matches!(
+                    result_kind,
+                    ArrayResult::Sort | ArrayResult::Sorted | ArrayResult::Grouping
+                )
+            {
+                None
+            } else {
+                args.get(1).copied()
+            },
+            initial: if reduction {
+                args.get(1).copied()
+            } else {
+                None
+            },
+        };
+        if result_kind == ArrayResult::Flat {
+            if args.is_empty() {
+                self.accept_array_callback(invocation);
+            } else {
+                // Depth conversion/value semantics are not available as typed
+                // facts; do not interpret source literal spelling here.
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            }
+            return true;
+        }
+        if result_kind == ArrayResult::FromElements && args.len() == 1 {
+            self.seed(OriginSeed {
+                value: result,
+                type_id: None,
+            });
+            self.subscribe_array_copy(
+                receiver,
+                ElementCopy {
+                    result,
+                    call: target.call,
+                    mode: ElementCopyMode::Direct,
+                },
+            );
+            return true;
+        }
+        let callback_index = usize::from(matches!(
+            result_kind,
+            ArrayResult::FromElements | ArrayResult::Grouping
+        ));
+        let Some(&argument) = args.get(callback_index) else {
+            if matches!(result_kind, ArrayResult::Sort | ArrayResult::Sorted) {
+                self.accept_array_callback(invocation);
+            } else {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            }
+            return true;
+        };
+        if self.standard.callbacks_by_value.len() >= self.limits.max_targets {
+            self.limit();
+            return true;
+        }
+        self.standard
+            .callbacks_by_value
+            .entry(argument)
+            .or_default()
+            .push(invocation);
+        if !matches!(
+            invocation.result_kind,
+            ArrayResult::OriginalValue
+                | ArrayResult::Reduce
+                | ArrayResult::ReduceRight
+                | ArrayResult::Sort
+                | ArrayResult::Sorted
+        ) {
+            self.seed(OriginSeed {
+                value: invocation.result,
+                type_id: None,
+            });
+        }
+        let origins: Vec<_> = self
+            .facts
+            .get(&argument)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        for origin in origins {
+            self.queue.push_back((argument, origin));
+        }
+        true
+    }
+    // Successful input-result flow requires a callable callback, independently of
+    // whether its body or any formal parameters are available to this query.
+    fn accept_array_callback(&mut self, invocation: ArrayCallbackInvocation) {
+        if !self.standard.accepted_calls.insert(invocation.call) {
+            return;
+        }
+        match invocation.result_kind {
+            ArrayResult::OriginalValue => self.memory_access(
+                invocation.receiver,
+                MemoryMember::Element,
+                invocation.result,
+                false,
+            ),
+            ArrayResult::OriginalElements | ArrayResult::Sorted | ArrayResult::Flat => {
+                self.seed(OriginSeed {
+                    value: invocation.result,
+                    type_id: None,
+                });
+                self.subscribe_array_copy(
+                    invocation.receiver,
+                    ElementCopy {
+                        result: invocation.result,
+                        call: invocation.call,
+                        mode: if invocation.result_kind == ArrayResult::Flat {
+                            ElementCopyMode::FlattenOne
+                        } else {
+                            ElementCopyMode::Direct
+                        },
+                    },
+                );
+            }
+            ArrayResult::Sort => self.edge(
+                invocation.receiver,
+                invocation.result,
+                OriginTransferCause::Invocation {
+                    target: InvocationTarget {
+                        call: invocation.call,
+                        callee: invocation.api,
+                        receiver: ReceiverSupply::None,
+                    },
+                    kind: TransferKind::ReturnToResult { position: 0 },
+                },
+            ),
+            ArrayResult::MappedElements
+            | ArrayResult::FlatMappedElements
+            | ArrayResult::ConstructedElements
+            | ArrayResult::OfElements
+            | ArrayResult::FromElements
+            | ArrayResult::Grouping
+            | ArrayResult::Scalar
+            | ArrayResult::Reduce
+            | ArrayResult::ReduceRight
+            | ArrayResult::ElementValue
+            | ArrayResult::CopiedElements
+            | ArrayResult::MutatedReceiver
+            | ArrayResult::FilledReceiver => {}
+        }
+    }
+    pub(super) fn finish_array_callbacks(&mut self) {
+        let mut calls: Vec<_> = self
+            .standard
+            .callbacks_by_value
+            .values()
+            .flatten()
+            .map(|invocation| invocation.call)
+            .collect();
+        calls.sort_by_key(|call| (call.caller, call.site.0));
+        calls.dedup();
+        for call in calls {
+            if !self.step() {
+                break;
+            }
+            if !self.standard.accepted_calls.contains(&call) {
+                // Unknown or unrepresented callback capabilities cannot establish
+                // successful library result flow. Keep this query qualified.
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
+            }
+        }
+        let mut unsupported: Vec<_> = self
+            .standard
+            .flatten_values
+            .iter()
+            .filter(|(value, _)| {
+                self.facts
+                    .get(value)
+                    .is_none_or(|origins| origins.is_empty())
+            })
+            .flat_map(|(_, copies)| copies.iter().map(|copy| copy.call))
+            .chain(
+                self.standard
+                    .element_copies
+                    .iter()
+                    .filter(|(value, _)| {
+                        self.facts
+                            .get(value)
+                            .is_none_or(|origins| origins.is_empty())
+                    })
+                    .flat_map(|(_, copies)| {
+                        copies
+                            .iter()
+                            .filter(|copy| copy.mode == ElementCopyMode::FlattenOne)
+                            .map(|copy| copy.call)
+                    }),
+            )
+            .collect();
+        unsupported.extend(
+            self.standard
+                .single_array_arguments
+                .iter()
+                .filter(|(value, _)| {
+                    self.facts
+                        .get(value)
+                        .is_none_or(|origins| origins.is_empty())
+                })
+                .flat_map(|(_, copies)| copies.iter().map(|copy| copy.call)),
+        );
+        unsupported.sort_by_key(|call| (call.caller, call.site.0));
+        unsupported.dedup();
+        for call in unsupported {
+            if !self.step() {
+                break;
+            }
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
+        }
+    }
+    fn standard_weak_reference(
+        &mut self,
+        target: InvocationTarget,
+        role: WeakReferenceRole,
+    ) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            self.diagnostic(OriginDiagnostic::InvalidCall(target.call));
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            self.diagnostic(OriginDiagnostic::InvalidCall(target.call));
+            return true;
+        };
+        if !matches!(
+            cfg.operands.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) || !matches!(
+            call.kind,
+            InvocationKind::Call | InvocationKind::Construction
+        ) {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let (constructed, receiver, argument) =
+            if let Some(actuals) = self.invocation.actuals.get(&target) {
+                (
+                    actuals.constructed,
+                    actuals.receiver,
+                    actuals.arguments.first().map(|&(value, _)| value),
+                )
+            } else {
+                let args = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+                if args
+                    .iter()
+                    .any(|argument| argument.kind != ArgumentKind::Positional)
+                {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                    return true;
+                }
+                (
+                    call.kind == InvocationKind::Construction,
+                    call.receiver.map(|expression| ValueRef {
+                        function: target.call.caller,
+                        expression,
+                    }),
+                    args.first().map(|argument| ValueRef {
+                        function: target.call.caller,
+                        expression: argument.value,
+                    }),
+                )
+            };
+        match role {
+            WeakReferenceRole::Construct if constructed => {
+                let Some(argument) = argument else {
+                    return true;
+                };
+                let construction = WeakConstruction {
+                    result,
+                    call: target.call,
+                };
+                if self
+                    .standard
+                    .weak_constructor_bindings
+                    .contains(&(argument, construction))
+                {
+                    return true;
+                }
+                if self.standard.weak_constructor_bindings.len() >= self.limits.max_transfers {
+                    self.limit();
+                    return true;
+                }
+                self.standard
+                    .weak_constructor_bindings
+                    .insert((argument, construction));
+                self.standard
+                    .weak_constructors
+                    .entry(argument)
+                    .or_default()
+                    .push(construction);
+                let mut origins: Vec<_> = self
+                    .facts
+                    .get(&argument)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                origins.sort_by_key(|origin| origin.0);
+                for origin in origins {
+                    self.weak_constructor_origin(argument, origin, construction);
+                }
+            }
+            WeakReferenceRole::Dereference if !constructed => {
+                let Some(receiver) = receiver else {
+                    return true;
+                };
+                if self.standard.weak_read_bindings.contains(&(result, target)) {
+                    return true;
+                }
+                if self.standard.weak_read_bindings.len() >= self.limits.max_transfers {
+                    self.limit();
+                    return true;
+                }
+                self.standard.weak_read_bindings.insert((result, target));
+                self.standard
+                    .weak_reads
+                    .entry(result)
+                    .or_default()
+                    .push(target);
+                // Only a supported constructor writes this internal member. A
+                // user field, element or unbranded receiver cannot supply it.
+                self.memory_access(receiver, MemoryMember::WeakTarget, result, false);
+            }
+            _ => {}
+        }
+        true
+    }
+    fn array_origin(&self, origin: OriginId) -> bool {
+        self.derived_array_origin(origin)
+            || self
+                .ordinary_origin_value(origin)
+                .is_some_and(|value| self.native_array_value(value))
+    }
+    fn weak_reference_origin(&self, origin: OriginId) -> Option<bool> {
+        if self.derived_array_origin(origin) {
+            return Some(true);
+        }
+        let value = self.ordinary_origin_value(origin)?;
+        let expression = self
+            .icfg
+            .get_cfg(value.function)?
+            .operands
+            .expressions
+            .get(value.expression.0 as usize)?;
+        if expression.kind == ExpressionKind::Literal {
+            return Some(false);
+        }
+        if self.function_value_origin(origin)
+            || matches!(
+                expression.kind,
+                ExpressionKind::Collection | ExpressionKind::Construction(_)
+            )
+            || matches!(expression.kind, ExpressionKind::CallResult(site)
+                if self.icfg.get_cfg(value.function)
+                    .and_then(|cfg| cfg.operands.calls.get(site.0 as usize))
+                    .is_some_and(|call| call.kind == InvocationKind::Construction))
+        {
+            Some(true)
+        } else {
+            // A nominal annotation alone is not runtime object capability. In
+            // particular, opaque/structural type seeds cannot bypass the guard.
+            None
+        }
+    }
+    fn weak_constructor_origin(
+        &mut self,
+        argument: ValueRef,
+        origin: OriginId,
+        construction: WeakConstruction,
+    ) {
+        if !self.step() {
+            return;
+        }
+        match self.weak_reference_origin(origin) {
+            Some(true) => {}
+            Some(false) => return,
+            None => {
+                // An opaque origin can be weakly holdable on a successful path;
+                // retain that possibility without asserting runtime capability.
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                    construction.call,
+                ));
+            }
+        }
+        let allocation = OriginSeed {
+            value: construction.result,
+            type_id: None,
+        };
+        self.seed(allocation);
+        let Some(&object) = self.seed_ids.get(&allocation) else {
+            return;
+        };
+        if self
+            .field_stores
+            .get(&(object, MemoryMember::WeakTarget))
+            .is_some_and(|values| values.contains(&argument))
+        {
+            // A later accepted origin must reach existing reads, without
+            // forwarding primitive/unknown origins from this same expression.
+            let mut reads: Vec<_> = self
+                .field_loads
+                .get(&(object, MemoryMember::WeakTarget))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            reads.sort_by_key(|value| (value.function, value.expression.0));
+            for read in reads {
+                self.weak_target_return_origin(argument, read, origin);
+            }
+        } else {
+            // Attach storage to the new allocation alone, not every possible
+            // origin that a merged caller may also carry at the result value.
+            self.bind_field(
+                FieldAccess {
+                    member: MemoryMember::WeakTarget,
+                    value: argument,
+                    store: true,
+                },
+                object,
+            );
+        }
+    }
+    pub(super) fn weak_target_return(&mut self, from: ValueRef, to: ValueRef) {
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&from)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if self.weak_reference_origin(origin) != Some(false) {
+                self.weak_target_return_origin(from, to, origin);
+            }
+        }
+    }
+    fn weak_target_return_origin(&mut self, from: ValueRef, to: ValueRef, origin: OriginId) {
+        if !self.step() {
+            return;
+        }
+        let mut targets = self
+            .standard
+            .weak_reads
+            .get(&to)
+            .cloned()
+            .unwrap_or_default();
+        targets.sort_by_key(|target| target_key(*target));
+        for target in targets {
+            if !self.step() {
+                break;
+            }
+            let transfer = ValueTransfer {
+                from: BindingSource::Expression(from),
+                to,
+                kind: TransferKind::ReturnToResult { position: 0 },
+            };
+            if self.observe_summary_transfer(target, transfer) {
+                if self.output.transfers.len() >= self.limits.max_transfers {
+                    self.limit();
+                    return;
+                }
+                self.output.transfers.push(OriginTransfer {
+                    from,
+                    to,
+                    cause: OriginTransferCause::Invocation {
+                        target,
+                        kind: transfer.kind,
+                    },
+                });
+            }
+            // This witness is conditional on successful weak retention; opaque
+            // origins remain qualified rather than proven holdable. Do not
+            // install an unconditional adjacency edge: its producer may later
+            // acquire primitive origins that make construction abrupt. A weak
+            // target remains possible here; GC liveness is not established.
+            self.fact(to, origin);
+        }
+    }
+    fn observe_summary_transfer(
+        &mut self,
+        target: InvocationTarget,
+        transfer: ValueTransfer,
+    ) -> bool {
+        if self.limited {
+            return false;
+        }
+        let key = (target_key(target), value_transfer_key(transfer));
+        if self.standard.observations.contains(&key) {
+            return false;
+        }
+        if self.output.invocation_transfers.len() >= self.limits.max_transfers {
+            self.limit();
+            return false;
+        }
+        self.standard.observations.insert(key);
+        self.output
+            .invocation_transfers
+            .push(InvocationValueTransfer { target, transfer });
+        true
+    }
+    fn summary_transfer(&mut self, target: InvocationTarget, transfer: ValueTransfer) {
+        if !self.observe_summary_transfer(target, transfer) {
+            return;
+        }
+        match transfer.from {
+            BindingSource::Expression(from) => self.edge(
+                from,
+                transfer.to,
+                OriginTransferCause::Invocation {
+                    target,
+                    kind: transfer.kind,
+                },
+            ),
+            BindingSource::Implicit(_) => self.diagnostic(OriginDiagnostic::ImplicitValue {
+                target,
+                kind: transfer.kind,
+            }),
+        }
+    }
+    fn standard_fixed_callback(
+        &mut self,
+        target: InvocationTarget,
+        role: FixedCallbackRole,
+    ) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            return true;
+        };
+        if call.kind != InvocationKind::Call
+            || !matches!(
+                cfg.operands.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            )
+        {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let callback = if let Some(actuals) = self.invocation.actuals.get(&target) {
+            if actuals.constructed {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return true;
+            }
+            actuals.arguments.get(1).map(|&(value, _)| value)
+        } else {
+            let arguments = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+            if arguments
+                .iter()
+                .any(|argument| argument.kind != ArgumentKind::Positional)
+            {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return true;
+            }
+            arguments.get(1).map(|argument| ValueRef {
+                function: target.call.caller,
+                expression: argument.value,
+            })
+        };
+        // Native operands do not decode JSON text or simulate the parsed walk,
+        // key set, input validity, or holder allocation. Keep those Unknown.
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        let Some(callback) = callback else {
+            return true;
+        };
+        let invocation = FixedCallbackInvocation {
+            call: target.call,
+            result,
+            role,
+        };
+        if self
+            .standard
+            .fixed_invocations
+            .contains(&(callback, invocation))
+        {
+            return true;
+        }
+        if self.standard.fixed_invocations.len() >= self.limits.max_targets {
+            self.limit();
+            return true;
+        }
+        self.standard
+            .fixed_invocations
+            .insert((callback, invocation));
+        self.standard
+            .fixed_callbacks
+            .entry(callback)
+            .or_default()
+            .push(invocation);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&callback)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                break;
+            }
+            self.queue.push_back((callback, origin));
+        }
+        true
+    }
+    fn source_callback_operands(&mut self, target: InvocationTarget) -> Option<CallbackOperands> {
+        if !self
+            .icfg
+            .call_graph()
+            .id_to_index
+            .contains_key(&target.callee)
+        {
+            return None;
+        }
+        self.load(target.callee);
+        if self.limited {
+            return None;
+        }
+        let cfg = self.icfg.get_cfg(target.callee)?;
+        if !matches!(
+            cfg.operands.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) {
+            self.diagnostic(OriginDiagnostic::Binding {
+                target,
+                diagnostic: BindingDiagnostic::LanguageBoundary,
+            });
+            return None;
+        }
+        if cfg.operands.formals.len() > self.limits.max_facts
+            || cfg.operands.returns.len() > self.limits.max_transfers
+        {
+            self.limit();
+            return None;
+        }
+        let formals = cfg.operands.formals.clone();
+        let mut returns = Vec::new();
+        for returned in &cfg.operands.returns {
+            for &expression in returned.values.slice(&cfg.operands.inputs).unwrap_or(&[]) {
+                if returns.len() >= self.limits.max_transfers {
+                    self.limit();
+                    return None;
+                }
+                returns.push(ValueRef {
+                    function: target.callee,
+                    expression,
+                });
+            }
+        }
+        let return_partial = cfg.operands.generator
+            || cfg.operands.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.kind,
+                    OperandDiagnosticKind::ReturnConvention
+                        | OperandDiagnosticKind::MalformedSyntax
+                        | OperandDiagnosticKind::DepthLimit
+                )
+            });
+        Some(CallbackOperands {
+            formals,
+            returns,
+            return_partial,
+        })
+    }
+    fn fixed_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        let invocations = self
+            .standard
+            .fixed_callbacks
+            .get(&value)
+            .cloned()
+            .unwrap_or_default();
+        for invocation in invocations {
+            if !self.step() {
+                break;
+            }
+            let variants = match self.callback_bound_arguments(binding) {
+                invocation_origins::CallbackBoundArguments::Unbound => {
+                    vec![(None, None, Vec::new())]
+                }
+                invocation_origins::CallbackBoundArguments::Known(variants) => variants
+                    .into_iter()
+                    .map(|(index, bound)| (Some(index), bound.receiver, bound.prefix))
+                    .collect(),
+                invocation_origins::CallbackBoundArguments::Unknown => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.call,
+                    ));
+                    continue;
+                }
+            };
+            for (variant, receiver, prefix) in variants {
+                if !self.step() {
+                    break;
+                }
+                let target = InvocationTarget {
+                    call: invocation.call,
+                    callee: binding.callee,
+                    receiver: receiver
+                        .map(ReceiverSupply::BoundValue)
+                        .unwrap_or(ReceiverSupply::None),
+                };
+                let key = (binding.origin, target, invocation.role, variant);
+                if self.standard.fixed_bindings.contains(&key) {
+                    continue;
+                }
+                if self.standard.fixed_bindings.len() >= self.limits.max_targets {
+                    self.limit();
+                    return;
+                }
+                let Some(operands) = self.source_callback_operands(target) else {
+                    continue;
+                };
+                self.standard.fixed_bindings.insert(key);
+                for formal in operands.formals {
+                    if !self.step() {
+                        break;
+                    }
+                    let to = ValueRef {
+                        function: binding.callee,
+                        expression: formal.value,
+                    };
+                    let (from, kind, default_possible) = match formal.kind {
+                        FormalKind::Receiver => (
+                            receiver.map(BindingSource::Expression).unwrap_or(
+                                BindingSource::Implicit(if variant.is_some() {
+                                    ImplicitValue::Undefined
+                                } else {
+                                    ImplicitValue::Unknown
+                                }),
+                            ),
+                            TransferKind::ReceiverToFormal,
+                            false,
+                        ),
+                        FormalKind::Positional(position) if (position as usize) < prefix.len() => {
+                            let actual = prefix[position as usize];
+                            let default_possible =
+                                self.icfg.get_cfg(actual.function).is_none_or(|cfg| {
+                                    !crate::call_bindings::definitely_defined(
+                                        &cfg.operands,
+                                        actual.expression,
+                                        0,
+                                    )
+                                });
+                            (
+                                BindingSource::Expression(actual),
+                                TransferKind::ActualToFormal,
+                                default_possible,
+                            )
+                        }
+                        FormalKind::Positional(position)
+                            if (position as usize) - prefix.len() < 2 =>
+                        {
+                            (
+                                BindingSource::Implicit(ImplicitValue::Unknown),
+                                TransferKind::ImplicitToFormal,
+                                (position as usize) - prefix.len() == 1,
+                            )
+                        }
+                        FormalKind::Positional(_) => {
+                            if let Some(expression) = formal.default_value {
+                                (
+                                    BindingSource::Expression(ValueRef {
+                                        function: binding.callee,
+                                        expression,
+                                    }),
+                                    TransferKind::DefaultToFormal {
+                                        evaluation: DefaultEvaluation::Invocation,
+                                        conditional: false,
+                                    },
+                                    false,
+                                )
+                            } else {
+                                (
+                                    BindingSource::Implicit(ImplicitValue::Undefined),
+                                    TransferKind::ImplicitToFormal,
+                                    false,
+                                )
+                            }
+                        }
+                        _ => {
+                            self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                                target,
+                                kind: TransferKind::PossibleSpreadToFormal,
+                            });
+                            continue;
+                        }
+                    };
+                    self.summary_transfer(target, ValueTransfer { from, to, kind });
+                    if default_possible && let Some(expression) = formal.default_value {
+                        self.summary_transfer(
+                            target,
+                            ValueTransfer {
+                                from: BindingSource::Expression(ValueRef {
+                                    function: binding.callee,
+                                    expression,
+                                }),
+                                to,
+                                kind: TransferKind::DefaultToFormal {
+                                    evaluation: DefaultEvaluation::Invocation,
+                                    conditional: true,
+                                },
+                            },
+                        );
+                    }
+                }
+                if operands.return_partial {
+                    self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                        target,
+                        kind: TransferKind::ReturnToResult { position: 0 },
+                    });
+                    continue;
+                }
+                // A root reviver is called even for a primitive parsed result;
+                // its ordinary return is JSON.parse's actual result. Unknown
+                // walk/key roles above qualify this possible-root projection.
+                for returned in operands.returns {
+                    if !self.step() {
+                        break;
+                    }
+                    self.summary_transfer(
+                        target,
+                        ValueTransfer {
+                            from: BindingSource::Expression(returned),
+                            to: invocation.result,
+                            kind: TransferKind::ReturnToResult { position: 0 },
+                        },
+                    );
+                }
+            }
+        }
+    }
+    pub(super) fn standard_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        self.array_factory_value(value, binding);
+        self.fixed_callback_value(value, binding);
+
+        let invocations = self
+            .standard
+            .callbacks_by_value
+            .get(&value)
+            .cloned()
+            .unwrap_or_default();
+        for invocation in invocations {
+            if !self.step() {
+                break;
+            }
+            let callback_this = match binding.receiver {
+                ReceiverSupply::BoundValue(value) => Some(value),
+                ReceiverSupply::None => invocation.this_arg,
+                _ => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.call,
+                    ));
+                    continue;
+                }
+            };
+            let target = InvocationTarget {
+                call: invocation.call,
+                callee: binding.callee,
+                receiver: callback_this
+                    .map(ReceiverSupply::BoundValue)
+                    .unwrap_or(ReceiverSupply::None),
+            };
+            if self.standard.callbacks.contains(&target) {
+                continue;
+            }
+            if self.standard.callbacks.len() >= self.limits.max_targets {
+                self.limit();
+                break;
+            }
+            self.standard.callbacks.insert(target);
+            if !self
+                .icfg
+                .call_graph()
+                .id_to_index
+                .contains_key(&binding.callee)
+            {
+                continue;
+            }
+            self.accept_array_callback(invocation);
+            let Some(CallbackOperands {
+                formals,
+                returns,
+                return_partial,
+            }) = self.source_callback_operands(target)
+            else {
+                continue;
+            };
+            if matches!(
+                invocation.result_kind,
+                ArrayResult::Reduce | ArrayResult::ReduceRight
+            ) {
+                let mut reduction = ReductionBinding {
+                    invocation,
+                    target,
+                    accumulator: None,
+                    element: None,
+                    returns: if return_partial { Vec::new() } else { returns },
+                };
+                for formal in formals {
+                    if !self.step() {
+                        break;
+                    }
+                    let to = ValueRef {
+                        function: binding.callee,
+                        expression: formal.value,
+                    };
+                    if formal.default_value.is_some() {
+                        self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                            target,
+                            kind: TransferKind::ActualToFormal,
+                        });
+                    }
+                    let from = match formal.kind {
+                        FormalKind::Positional(0) => {
+                            reduction.accumulator = Some(to);
+                            continue;
+                        }
+                        FormalKind::Positional(1) => {
+                            reduction.element = Some(to);
+                            continue;
+                        }
+                        FormalKind::Positional(2) => {
+                            BindingSource::Implicit(ImplicitValue::Unknown)
+                        }
+                        FormalKind::Positional(3) => BindingSource::Expression(invocation.receiver),
+                        FormalKind::Receiver => callback_this
+                            .map(BindingSource::Expression)
+                            .unwrap_or(BindingSource::Implicit(ImplicitValue::Undefined)),
+                        FormalKind::Positional(_) => {
+                            BindingSource::Implicit(ImplicitValue::Undefined)
+                        }
+                        _ => {
+                            self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                                target,
+                                kind: TransferKind::PossibleSpreadToFormal,
+                            });
+                            continue;
+                        }
+                    };
+                    let kind = if formal.kind == FormalKind::Receiver {
+                        TransferKind::ReceiverToFormal
+                    } else if matches!(from, BindingSource::Expression(_)) {
+                        TransferKind::ActualToFormal
+                    } else {
+                        TransferKind::ImplicitToFormal
+                    };
+                    self.summary_transfer(target, ValueTransfer { from, to, kind });
+                }
+                if return_partial {
+                    self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                        target,
+                        kind: TransferKind::ReturnToResult { position: 0 },
+                    });
+                }
+                self.standard
+                    .reductions
+                    .entry(invocation.receiver)
+                    .or_default()
+                    .push(reduction.clone());
+                let mut origins: Vec<_> = self
+                    .facts
+                    .get(&invocation.receiver)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                origins.sort_by_key(|origin| origin.0);
+                for origin in origins {
+                    self.reduction_receiver(origin, &reduction);
+                }
+                continue;
+            }
+            for formal in formals {
+                if !self.step() {
+                    break;
+                }
+                let to = ValueRef {
+                    function: binding.callee,
+                    expression: formal.value,
+                };
+                let (from, kind) = match formal.kind {
+                    FormalKind::Receiver => (
+                        callback_this
+                            .map(BindingSource::Expression)
+                            .unwrap_or(BindingSource::Implicit(ImplicitValue::Undefined)),
+                        TransferKind::ReceiverToFormal,
+                    ),
+                    FormalKind::Positional(position)
+                        if position == 0
+                            || (position == 1
+                                && matches!(
+                                    invocation.result_kind,
+                                    ArrayResult::Sort | ArrayResult::Sorted
+                                )) =>
+                    {
+                        self.array_element_formal(invocation.receiver, to, target);
+                        if formal.default_value.is_some() {
+                            self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                                target,
+                                kind: TransferKind::ActualToFormal,
+                            });
+                        }
+                        continue;
+                    }
+                    FormalKind::Positional(1)
+                        if !matches!(
+                            invocation.result_kind,
+                            ArrayResult::Sort | ArrayResult::Sorted
+                        ) =>
+                    {
+                        (
+                            BindingSource::Implicit(ImplicitValue::Unknown),
+                            TransferKind::ImplicitToFormal,
+                        )
+                    }
+                    FormalKind::Positional(2)
+                        if !matches!(
+                            invocation.result_kind,
+                            ArrayResult::Sort
+                                | ArrayResult::Sorted
+                                | ArrayResult::FromElements
+                                | ArrayResult::Grouping
+                        ) =>
+                    {
+                        (
+                            BindingSource::Expression(invocation.receiver),
+                            TransferKind::ActualToFormal,
+                        )
+                    }
+                    FormalKind::Positional(_) => {
+                        if let Some(expression) = formal.default_value {
+                            (
+                                BindingSource::Expression(ValueRef {
+                                    function: binding.callee,
+                                    expression,
+                                }),
+                                TransferKind::DefaultToFormal {
+                                    evaluation: DefaultEvaluation::Invocation,
+                                    conditional: false,
+                                },
+                            )
+                        } else {
+                            (
+                                BindingSource::Implicit(ImplicitValue::Undefined),
+                                TransferKind::ImplicitToFormal,
+                            )
+                        }
+                    }
+                    _ => {
+                        self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                            target,
+                            kind: TransferKind::PossibleSpreadToFormal,
+                        });
+                        continue;
+                    }
+                };
+                self.summary_transfer(target, ValueTransfer { from, to, kind });
+            }
+            if !matches!(
+                invocation.result_kind,
+                ArrayResult::MappedElements
+                    | ArrayResult::FlatMappedElements
+                    | ArrayResult::FromElements
+            ) {
+                continue;
+            }
+            if return_partial {
+                self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                    target,
+                    kind: TransferKind::ReturnToResult { position: 0 },
+                });
+                continue;
+            }
+            for returned in returns {
+                if invocation.result_kind == ArrayResult::FlatMappedElements {
+                    self.flatten_array_value(
+                        returned,
+                        ElementCopy {
+                            result: invocation.result,
+                            call: invocation.call,
+                            mode: ElementCopyMode::FlattenOne,
+                        },
+                    );
+                } else {
+                    self.memory_access(invocation.result, MemoryMember::Element, returned, true);
+                }
+            }
+        }
+    }
+    fn reduction_receiver(&mut self, origin: OriginId, binding: &ReductionBinding) {
+        if !self.step()
+            || self
+                .standard
+                .reduction_evidence
+                .contains(&(origin, binding.target))
+        {
+            return;
+        }
+        if self.standard.reduction_evidence.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .reduction_evidence
+            .insert((origin, binding.target));
+        let invocation = binding.invocation;
+        let source = self.ordinary_origin_value(origin);
+        // A literal carried through an alias supplies its original syntax,
+        // not current length or indexed contents after intervening effects.
+        // Only a receiver evaluated as this literal retains the initial shape
+        // at entry to the intrinsic; aggregate aliases use qualified may-flow.
+        let elements = source
+            .filter(|&source| source == invocation.receiver)
+            .and_then(|source| self.array_actuals(source));
+        let Some(mut elements) = elements else {
+            // Merged unknown collections expose possible members, not cardinality
+            // or first/last slots. Retain may-flow and qualify this approximation.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                invocation.call,
+            ));
+            if let Some(acc) = binding.accumulator {
+                if let Some(initial) = invocation.initial {
+                    self.summary_transfer(
+                        binding.target,
+                        ValueTransfer {
+                            from: BindingSource::Expression(initial),
+                            to: acc,
+                            kind: TransferKind::ActualToFormal,
+                        },
+                    );
+                } else {
+                    self.memory_access(invocation.receiver, MemoryMember::Element, acc, false);
+                }
+            }
+            if let Some(element) = binding.element {
+                self.array_element_formal(invocation.receiver, element, binding.target);
+            }
+            if let Some(initial) = invocation.initial {
+                self.edge(
+                    initial,
+                    invocation.result,
+                    OriginTransferCause::Invocation {
+                        target: InvocationTarget {
+                            call: invocation.call,
+                            callee: invocation.api,
+                            receiver: ReceiverSupply::None,
+                        },
+                        kind: TransferKind::ReturnToResult { position: 0 },
+                    },
+                );
+            } else {
+                self.memory_access(
+                    invocation.receiver,
+                    MemoryMember::Element,
+                    invocation.result,
+                    false,
+                );
+            }
+            self.reduction_returns(binding);
+            return;
+        };
+        if invocation.result_kind == ArrayResult::ReduceRight {
+            elements.reverse();
+        }
+        let initial = invocation.initial.or_else(|| {
+            if elements.is_empty() {
+                None
+            } else {
+                Some(elements.remove(0))
+            }
+        });
+        if elements.is_empty() {
+            if let Some(initial) = initial {
+                self.edge(
+                    initial,
+                    invocation.result,
+                    OriginTransferCause::Invocation {
+                        target: InvocationTarget {
+                            call: invocation.call,
+                            callee: invocation.api,
+                            receiver: ReceiverSupply::None,
+                        },
+                        kind: TransferKind::ReturnToResult { position: 0 },
+                    },
+                );
+            } else {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                    invocation.call,
+                ));
+            }
+            return;
+        }
+        if let (Some(from), Some(to)) = (initial, binding.accumulator) {
+            self.summary_transfer(
+                binding.target,
+                ValueTransfer {
+                    from: BindingSource::Expression(from),
+                    to,
+                    kind: TransferKind::ActualToFormal,
+                },
+            );
+        }
+        if let Some(to) = binding.element {
+            // Entry cardinality does not prove later element contents: a reducer
+            // may write to its source. Reuse the merged store/read subscription.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                invocation.call,
+            ));
+            self.array_element_formal(invocation.receiver, to, binding.target);
+            for from in elements {
+                if !self.step() {
+                    break;
+                }
+                self.summary_transfer(
+                    binding.target,
+                    ValueTransfer {
+                        from: BindingSource::Expression(from),
+                        to,
+                        kind: TransferKind::ActualToFormal,
+                    },
+                );
+            }
+        }
+        self.reduction_returns(binding);
+    }
+    fn reduction_returns(&mut self, binding: &ReductionBinding) {
+        for &returned in &binding.returns {
+            if !self.step() {
+                break;
+            }
+            self.summary_transfer(
+                binding.target,
+                ValueTransfer {
+                    from: BindingSource::Expression(returned),
+                    to: binding.invocation.result,
+                    kind: TransferKind::ReturnToResult { position: 0 },
+                },
+            );
+            if let Some(to) = binding.accumulator {
+                self.summary_transfer(
+                    binding.target,
+                    ValueTransfer {
+                        from: BindingSource::Expression(returned),
+                        to,
+                        kind: TransferKind::ActualToFormal,
+                    },
+                );
+            }
+        }
+    }
+    fn array_element_formal(
+        &mut self,
+        receiver: ValueRef,
+        formal: ValueRef,
+        target: InvocationTarget,
+    ) {
+        if !self.step()
+            || self
+                .standard
+                .element_formals
+                .contains(&(receiver, formal, target))
+        {
+            return;
+        }
+        if self.standard.element_formals.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .element_formals
+            .insert((receiver, formal, target));
+        self.standard
+            .element_receivers
+            .entry(receiver)
+            .or_default()
+            .push((formal, target));
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&receiver)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            self.array_element_receiver(origin, formal, target);
+        }
+        self.memory_access(receiver, MemoryMember::Element, formal, false);
+    }
+    fn array_element_receiver(
+        &mut self,
+        origin: OriginId,
+        formal: ValueRef,
+        target: InvocationTarget,
+    ) {
+        if !self.step() {
+            return;
+        }
+        let key = (origin, formal, target);
+        if self.standard.element_evidence.contains(&key) {
+            return;
+        }
+        if self.standard.element_evidence.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.element_evidence.insert(key);
+        self.standard
+            .elements
+            .entry((origin, formal))
+            .or_default()
+            .push(target);
+    }
+    pub(super) fn standard_fact(&mut self, value: ValueRef, origin: OriginId) {
+        if self.derived_array_origin(origin) {
+            for invocation in self
+                .standard
+                .factories
+                .get(&value)
+                .cloned()
+                .unwrap_or_default()
+            {
+                if !self.step() {
+                    break;
+                }
+                // An array is an Object but never a constructor. Use the same
+                // fallback storage as native literal nonconstructor receivers.
+                self.install_array_factory_storage(invocation);
+            }
+        }
+        for (invocation, binding) in self
+            .standard
+            .factory_sources
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                break;
+            }
+            self.array_factory_binding(invocation, binding);
+        }
+        for construction in self
+            .standard
+            .weak_constructors
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.weak_constructor_origin(value, origin, construction);
+        }
+        for copy in self
+            .standard
+            .single_array_arguments
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.single_array_argument_origin(value, origin, copy);
+        }
+        for copy in self
+            .standard
+            .flatten_values
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.flatten_array_origin(value, origin, copy);
+        }
+        for reduction in self
+            .standard
+            .reductions
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.reduction_receiver(origin, &reduction);
+        }
+        for result in self
+            .standard
+            .element_copies
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.bind_array_element_copy(origin, result);
+        }
+        for (formal, target) in self
+            .standard
+            .element_receivers
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.array_element_receiver(origin, formal, target);
+        }
+    }
+    fn standard_array_factory(&mut self, invocation: Arc<ArrayFactoryInvocation>) -> bool {
+        if let Some(known) = self.standard.factory_invocations.get(&invocation).cloned() {
+            return self.replay_array_factory(known);
+        }
+        if self.standard.factory_invocations.len() >= self.limits.max_targets
+            || self
+                .standard
+                .factory_arguments
+                .saturating_add(invocation.args.len() + 1)
+                >= self.limits.max_facts
+        {
+            self.limit();
+            return true;
+        }
+        self.standard.factory_arguments += invocation.args.len() + 1;
+        self.standard
+            .factory_invocations
+            .insert(Arc::clone(&invocation));
+        if let Some(receiver) = invocation.receiver {
+            self.standard
+                .factories
+                .entry(receiver)
+                .or_default()
+                .push(Arc::clone(&invocation));
+        }
+        self.replay_array_factory(invocation)
+    }
+    fn install_array_factory_storage(&mut self, invocation: Arc<ArrayFactoryInvocation>) {
+        if self.standard.factory_storage.contains(&invocation) {
+            return;
+        }
+        if self.standard.factory_storage.len() >= self.limits.max_targets {
+            self.limit();
+            return;
+        }
+        self.standard
+            .factory_storage
+            .insert(Arc::clone(&invocation));
+        self.standard_array_policy(
+            invocation.target,
+            invocation.result_kind,
+            invocation.result,
+            invocation.receiver,
+            &invocation.args,
+        );
+    }
+    fn replay_array_factory(&mut self, invocation: Arc<ArrayFactoryInvocation>) -> bool {
+        let Some(receiver) = invocation.receiver else {
+            self.install_array_factory_storage(invocation);
+            return true;
+        };
+        let known_nonconstructor = self
+            .icfg
+            .get_cfg(receiver.function)
+            .and_then(|cfg| cfg.operands.expressions.get(receiver.expression.0 as usize))
+            .is_some_and(|expression| {
+                matches!(
+                    expression.kind,
+                    ExpressionKind::Literal | ExpressionKind::Collection
+                )
+            });
+        if known_nonconstructor {
+            self.install_array_factory_storage(invocation);
+            return true;
+        }
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&receiver)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                break;
+            }
+            // Resolve through the existing callable-origin notification, rather
+            // than a second receiver-to-function selector in this summary.
+            self.queue.push_back((receiver, origin));
+        }
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+            invocation.target.call,
+        ));
+        true
+    }
+    fn array_factory_value(&mut self, value: ValueRef, binding: CallableValue) {
+        for invocation in self
+            .standard
+            .factories
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                break;
+            }
+            self.array_factory_binding(invocation, binding);
+        }
+    }
+    fn array_factory_binding(
+        &mut self,
+        invocation: Arc<ArrayFactoryInvocation>,
+        binding: CallableValue,
+    ) {
+        if let Some(api) = self.icfg.call_graph().standard_callable(binding.callee) {
+            if array_result(api) == Some(ArrayResult::ConstructedElements)
+                || !rgctl_plugin_helpers::ecmascript_builtin_calls::intrinsic_constructible(api)
+            {
+                self.install_array_factory_storage(invocation);
+            } else {
+                // Intrinsic capability is canonical catalog knowledge, not a
+                // missing source CFG interpreted as source_constructible=None.
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                    invocation.target.call,
+                ));
+            }
+            return;
+        }
+        self.load(binding.callee);
+        let capability = self
+            .icfg
+            .get_cfg(binding.callee)
+            .and_then(|cfg| cfg.operands.source_constructible);
+        match capability {
+            Some(false) => self.install_array_factory_storage(invocation),
+            Some(true) if invocation.result_kind == ArrayResult::FromElements => {
+                // Array brand permits a possible iterable path, not proof of
+                // iteration, arraylike length or normal completion. Do not
+                // invent the generated length argument of the arraylike path.
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                    invocation.target.call,
+                ));
+                if let Some(&source) = invocation.args.first() {
+                    let key = (Arc::clone(&invocation), binding);
+                    if !self.standard.factory_source_bindings.contains(&key) {
+                        if self.standard.factory_source_bindings.len() >= self.limits.max_transfers
+                        {
+                            self.limit();
+                            return;
+                        }
+                        self.standard.factory_source_bindings.insert(key);
+                        self.standard
+                            .factory_sources
+                            .entry(source)
+                            .or_default()
+                            .push((Arc::clone(&invocation), binding));
+                    }
+                }
+                let input_array = invocation.args.first().is_some_and(|source| {
+                    self.native_array_value(*source)
+                        || self.facts.get(source).is_some_and(|origins| {
+                            origins.iter().any(|origin| self.array_origin(*origin))
+                        })
+                });
+                if input_array
+                    && self.construct_array_factory(
+                        invocation.target.call,
+                        binding,
+                        invocation.result,
+                    )
+                {
+                    self.install_array_factory_storage(invocation);
+                }
+            }
+            Some(true) | None => {
+                // Array.of always needs an unsupported generated length.
+                // Unavailable source capability never establishes construction.
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                    invocation.target.call,
+                ));
+            }
+        }
+    }
+    fn single_array_argument(&mut self, value: ValueRef, copy: ElementCopy) {
+        if !self.step() || self.standard.single_array_bindings.contains(&(value, copy)) {
+            return;
+        }
+        if self.standard.single_array_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.single_array_bindings.insert((value, copy));
+        self.standard
+            .single_array_arguments
+            .entry(value)
+            .or_default()
+            .push(copy);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&value)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            self.single_array_argument_origin(value, origin, copy);
+        }
+    }
+    fn single_array_argument_origin(
+        &mut self,
+        value: ValueRef,
+        origin: OriginId,
+        copy: ElementCopy,
+    ) {
+        if !self.step()
+            || self
+                .standard
+                .single_array_evidence
+                .contains(&(origin, value, copy))
+        {
+            return;
+        }
+        if self.standard.single_array_evidence.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .single_array_evidence
+            .insert((origin, value, copy));
+        if self.function_value_origin(origin) {
+            if self
+                .facts
+                .get(&value)
+                .is_some_and(|origins| origins.len() > 1)
+            {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(copy.call));
+            }
+            self.memory_access(copy.result, MemoryMember::Element, value, true);
+        } else {
+            // A single Number argument is length, not an element. No typed
+            // Number value model is available here to resolve other cases.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(copy.call));
+        }
+    }
+    fn subscribe_array_copy(&mut self, receiver: ValueRef, copy: ElementCopy) {
+        if !self.step() {
+            return;
+        }
+        self.standard
+            .element_copies
+            .entry(receiver)
+            .or_default()
+            .push(copy);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&receiver)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            self.bind_array_element_copy(origin, copy);
+        }
+    }
+    fn flatten_array_value(&mut self, value: ValueRef, copy: ElementCopy) {
+        if !self.step() || self.standard.flatten_bindings.contains(&(value, copy)) {
+            return;
+        }
+        if self.standard.flatten_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.flatten_bindings.insert((value, copy));
+        self.standard
+            .flatten_values
+            .entry(value)
+            .or_default()
+            .push(copy);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&value)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            self.flatten_array_origin(value, origin, copy);
+        }
+    }
+    fn flatten_array_origin(&mut self, value: ValueRef, origin: OriginId, copy: ElementCopy) {
+        if !self.step()
+            || self
+                .standard
+                .flatten_evidence
+                .contains(&(origin, value, copy))
+        {
+            return;
+        }
+        if self.standard.flatten_evidence.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.flatten_evidence.insert((origin, value, copy));
+        let source = self.ordinary_origin_value(origin);
+        let array = self.array_origin(origin);
+        let non_array = self.function_value_origin(origin)
+            || source.is_some_and(|source| {
+                self.icfg
+                    .get_cfg(source.function)
+                    .and_then(|cfg| cfg.operands.expressions.get(source.expression.0 as usize))
+                    .is_some_and(|expression| expression.kind == ExpressionKind::Literal)
+            });
+        if (!array && !non_array)
+            || self
+                .facts
+                .get(&value)
+                .is_some_and(|origins| origins.len() > 1)
+        {
+            // The heap stores source ValueRefs, whose possible origins may be
+            // mixed. Unknown IsArray and mixed routing remain qualified.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(copy.call));
+        }
+        if !non_array {
+            self.bind_array_element_copy(
+                origin,
+                ElementCopy {
+                    mode: ElementCopyMode::Direct,
+                    ..copy
+                },
+            );
+        }
+        if !array {
+            self.memory_access(copy.result, MemoryMember::Element, value, true);
+        }
+    }
+    fn bind_array_element_copy(&mut self, object: OriginId, result: ElementCopy) {
+        if !self.step() || self.standard.copy_bindings.contains(&(object, result)) {
+            return;
+        }
+        if self.standard.copy_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        if matches!(result.mode, ElementCopyMode::Field(_)) {
+            match self.weak_reference_origin(object) {
+                Some(false) => return,
+                Some(true) => {}
+                None => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(result.call))
+                }
+            }
+        }
+        if result.mode == ElementCopyMode::FlattenOne && !self.array_origin(object) {
+            // flat accepts array-like receivers. Missing array/property-source
+            // evidence qualifies the summary but never rejects their may-flow.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(result.call));
+        }
+        self.standard.copy_bindings.insert((object, result));
+        self.standard
+            .copies_by_origin
+            .entry(object)
+            .or_default()
+            .push(result);
+        let mut writes: Vec<_> = self
+            .field_stores
+            .get(&(
+                object,
+                match result.mode {
+                    ElementCopyMode::Field(member) => MemoryMember::Field(member),
+                    _ => MemoryMember::Element,
+                },
+            ))
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        writes.sort_by_key(|v| (v.function, v.expression.0));
+        for write in writes {
+            self.queue_array_element_copy(object, result, write);
+        }
+    }
+    fn queue_array_element_copy(
+        &mut self,
+        object: OriginId,
+        result: ElementCopy,
+        source: ValueRef,
+    ) {
+        if !self.step()
+            || self
+                .standard
+                .copied_members
+                .contains(&(object, result, source))
+        {
+            return;
+        }
+        if self.standard.copied_members.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .copied_members
+            .insert((object, result, source));
+        self.standard.pending_copies.push_back((result, source));
+    }
+    pub(super) fn standard_member_stored(
+        &mut self,
+        object: OriginId,
+        member: MemoryMember,
+        source: ValueRef,
+    ) {
+        let mut results = self
+            .standard
+            .copies_by_origin
+            .get(&object)
+            .cloned()
+            .unwrap_or_default();
+        results.sort_by_key(|copy| copy.key());
+        for result in results {
+            let source_member = match result.mode {
+                ElementCopyMode::Field(field) => MemoryMember::Field(field),
+                _ => MemoryMember::Element,
+            };
+            if source_member != member {
+                continue;
+            }
+            self.queue_array_element_copy(object, result, source);
+        }
+    }
+    pub(super) fn drain_array_element_copies(&mut self) {
+        while let Some((result, source)) = self.standard.pending_copies.pop_front() {
+            if !self.step() {
+                break;
+            }
+            // Stores may enqueue later copies, but never recursively drain them.
+            match result.mode {
+                ElementCopyMode::Direct => {
+                    self.memory_access(result.result, MemoryMember::Element, source, true)
+                }
+                ElementCopyMode::Derived(origin) => self.bind_field(
+                    FieldAccess {
+                        member: MemoryMember::Element,
+                        value: source,
+                        store: true,
+                    },
+                    OriginId(origin),
+                ),
+                ElementCopyMode::FlattenOne => self.flatten_array_value(source, result),
+                ElementCopyMode::Field(member) => {
+                    self.memory_access(result.result, MemoryMember::Field(member), source, true)
+                }
+            }
+        }
+    }
+    pub(super) fn observe_array_element(&mut self, from: ValueRef, to: ValueRef, object: OriginId) {
+        for target in self
+            .standard
+            .elements
+            .get(&(object, to))
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            let transfer = ValueTransfer {
+                from: BindingSource::Expression(from),
+                to,
+                kind: TransferKind::ActualToFormal,
+            };
+            let key = (target_key(target), value_transfer_key(transfer));
+            if self.standard.observations.contains(&key) {
+                continue;
+            }
+            if self.output.invocation_transfers.len() >= self.limits.max_transfers {
+                self.limit();
+                return;
+            }
+            self.standard.observations.insert(key);
+            self.output
+                .invocation_transfers
+                .push(InvocationValueTransfer { target, transfer });
+        }
+    }
+}

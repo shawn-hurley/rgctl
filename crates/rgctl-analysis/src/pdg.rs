@@ -2,11 +2,10 @@
 
 use crate::cfg::{BlockId, ControlFlowGraph, Statement};
 use crate::dataflow::{ReachingDefs, compute_reaching_definitions};
-use crate::dominance::{DominatorTree, compute_post_dominators};
+use crate::dominance::DominatorTree;
 use crate::hash_maps::{FxHashMap, FxHashSet};
 use rgctl_error::Result;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -331,82 +330,53 @@ impl ProgramDependenceGraph {
     }
 
     fn build_data_dependencies(&mut self, cfg: &ControlFlowGraph, reaching: &ReachingDefs) {
-        for block in cfg.blocks.values() {
-            let stmt_count = self
-                .block_nodes
-                .get(&block.id)
-                .map(|ids| ids.len())
-                .unwrap_or(0);
-
-            for idx in 0..stmt_count {
-                let Some(use_id) = self
-                    .block_nodes
-                    .get(&block.id)
-                    .and_then(|ids| ids.get(idx).copied())
-                else {
-                    continue;
-                };
-                let used_vars: SmallVec<[String; 4]> = self
-                    .nodes
-                    .get(&use_id)
-                    .map(|n| n.used_vars.iter().cloned().collect())
-                    .unwrap_or_default();
-
-                for var in &used_vars {
-                    for def in reaching.in_definitions_for_var(block.id, var) {
-                        self.push_data_dep(def.pdg_node, use_id, var, DataDepType::Flow);
-                    }
-
-                    for def_idx in 0..idx {
-                        let Some(def_id) = self
-                            .block_nodes
-                            .get(&block.id)
-                            .and_then(|ids| ids.get(def_idx).copied())
-                        else {
-                            continue;
-                        };
-                        let Some(def_node) = self.nodes.get(&def_id) else {
-                            continue;
-                        };
-                        if def_node.defined_vars.contains(var) {
-                            self.push_data_dep(def_id, use_id, var, DataDepType::Flow);
-                        } else if def_node.used_vars.contains(var) {
-                            self.push_data_dep(def_id, use_id, var, DataDepType::Anti);
-                        }
-                    }
-                }
+        let mut blocks: Vec<_> = cfg.blocks.keys().copied().collect();
+        blocks.sort_unstable();
+        for block in blocks {
+            let mut current: FxHashMap<u32, Vec<PdgNodeId>> = FxHashMap::default();
+            let mut readers: FxHashMap<u32, Vec<PdgNodeId>> = FxHashMap::default();
+            for definition in reaching.in_definitions(block) {
+                current
+                    .entry(definition.var_id)
+                    .or_default()
+                    .push(definition.pdg_node);
             }
-
-            for i in 0..stmt_count {
-                let Some(later_id) = self
-                    .block_nodes
-                    .get(&block.id)
-                    .and_then(|ids| ids.get(i).copied())
-                else {
+            let statements = self.block_nodes.get(&block).cloned().unwrap_or_default();
+            for statement in statements {
+                let Some(node) = self.nodes.get(&statement) else {
                     continue;
                 };
-                let defined: SmallVec<[String; 2]> = self
-                    .nodes
-                    .get(&later_id)
-                    .map(|n| n.defined_vars.iter().cloned().collect())
-                    .unwrap_or_default();
-                for var in &defined {
-                    for j in 0..i {
-                        let Some(earlier_id) = self
-                            .block_nodes
-                            .get(&block.id)
-                            .and_then(|ids| ids.get(j).copied())
-                        else {
-                            continue;
-                        };
-                        if self
-                            .nodes
-                            .get(&earlier_id)
-                            .is_some_and(|n| n.defined_vars.contains(var))
-                        {
-                            self.push_data_dep(earlier_id, later_id, var, DataDepType::Output);
-                        }
+                let mut used: Vec<_> = node.used_vars.iter().cloned().collect();
+                let mut defined: Vec<_> = node.defined_vars.iter().cloned().collect();
+                used.sort_unstable();
+                defined.sort_unstable();
+                // Reads precede writes within a compound assignment. A later
+                // definite local store kills earlier same-block definitions.
+                for variable in &used {
+                    let Some(id) = reaching.catalog.var_id_of(variable) else {
+                        continue;
+                    };
+                    for &producer in current.get(&id).into_iter().flatten() {
+                        self.push_data_dep(producer, statement, variable, DataDepType::Flow);
                     }
+                    readers.entry(id).or_default().push(statement);
+                }
+                for variable in &defined {
+                    let Some(id) = reaching.catalog.var_id_of(variable) else {
+                        continue;
+                    };
+                    for &producer in current.get(&id).into_iter().flatten() {
+                        self.push_data_dep(producer, statement, variable, DataDepType::Output);
+                    }
+                    if let Some(reads) = readers.get_mut(&id) {
+                        for &reader in reads.iter() {
+                            self.push_data_dep(reader, statement, variable, DataDepType::Anti);
+                        }
+                        reads.clear();
+                    }
+                    let producers = current.entry(id).or_default();
+                    producers.clear();
+                    producers.push(statement);
                 }
             }
         }
@@ -437,76 +407,65 @@ impl ProgramDependenceGraph {
         self.data_succ.entry(from).or_default().push(to);
     }
 
-    /// Precise control dependencies via dominance frontiers (Phase 13.2).
+    /// A branch controls the nodes along each successor's postdominator chain
+    /// up to the branch's immediate postdominator. Forward dominance frontiers
+    /// describe joins, not the control dependence of their predecessor arms.
     fn build_control_dependencies_dominance(
         &mut self,
         cfg: &ControlFlowGraph,
-        dom_tree: &DominatorTree,
+        _dom_tree: &DominatorTree,
     ) {
-        for block_id in cfg.blocks.keys() {
-            for &frontier_block in dom_tree.frontier(*block_id).iter() {
-                let Some(controller_nodes) = self.block_nodes.get(block_id).cloned() else {
-                    continue;
-                };
-                let Some(dependent_nodes) = self.block_nodes.get(&frontier_block).cloned() else {
-                    continue;
-                };
-                let controller = controller_nodes
-                    .iter()
-                    .copied()
-                    .find(|id| {
-                        self.nodes
-                            .get(id)
-                            .map(|n| n.statement.kind == crate::cfg::StatementKind::Branch)
-                            .unwrap_or(false)
-                    })
-                    .or_else(|| controller_nodes.last().copied());
-
-                if let Some(controller) = controller {
-                    for dependent in dependent_nodes {
-                        if dependent != controller {
-                            self.control_deps.push(ControlDependency {
-                                controller,
-                                dependent,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if self.control_deps.is_empty() {
-            self.build_control_dependencies_postdom(cfg);
-        }
-    }
-
-    /// Fallback post-dominator control dependencies (Phase 12).
-    fn build_control_dependencies_postdom(&mut self, cfg: &ControlFlowGraph) {
-        let post_dom = compute_post_dominators(cfg);
-
-        for edge in &cfg.edges {
-            if post_dom.immediately_post_dominates(edge.to, edge.from) {
+        let post = ImmediatePostdominators::build(cfg);
+        let mut seen = FxHashSet::default();
+        for (from, &block) in post.blocks.iter().enumerate() {
+            if cfg.successors(block).len() < 2 {
                 continue;
             }
-            if let Some(controller) = self.primary_node_for_block(edge.from)
-                && let Some(ids) = self.block_nodes.get(&edge.to)
-            {
-                for &dependent in ids {
-                    if dependent != controller {
-                        self.control_deps.push(ControlDependency {
-                            controller,
-                            dependent,
-                        });
+            let Some(controller) = self.block_nodes.get(&block).and_then(|ids| {
+                ids.iter()
+                    .rev()
+                    .copied()
+                    .find(|id| {
+                        self.nodes.get(id).is_some_and(|node| {
+                            node.statement.kind == crate::cfg::StatementKind::Branch
+                        })
+                    })
+                    .or_else(|| ids.last().copied())
+            }) else {
+                continue;
+            };
+            let Some(stop) = post.parent[from] else {
+                continue;
+            };
+            for &successor in cfg.successors(block) {
+                let Some(&start) = post.index.get(&successor) else {
+                    continue;
+                };
+                let mut runner = start;
+                for _ in 0..=post.blocks.len() {
+                    if runner == stop || runner == post.blocks.len() {
+                        break;
                     }
+                    if let Some(nodes) = self.block_nodes.get(&post.blocks[runner]) {
+                        for &dependent in nodes {
+                            if dependent != controller && seen.insert((controller, dependent)) {
+                                self.control_deps.push(ControlDependency {
+                                    controller,
+                                    dependent,
+                                });
+                            }
+                        }
+                    }
+                    let Some(next) = post.parent[runner] else {
+                        break;
+                    };
+                    if next == runner {
+                        break;
+                    }
+                    runner = next;
                 }
             }
         }
-    }
-
-    fn primary_node_for_block(&self, block: BlockId) -> Option<PdgNodeId> {
-        self.block_nodes
-            .get(&block)
-            .and_then(|ids| ids.first().copied())
     }
 
     /// Find a PDG node by block and statement line.
@@ -588,6 +547,102 @@ impl ProgramDependenceGraph {
             }
         }
         max_depth
+    }
+}
+
+/// Dense reverse-CFG CHK index. The extra root joins actual terminal blocks;
+/// no CFG statements, edges, or completion paths are fabricated or cloned.
+struct ImmediatePostdominators {
+    blocks: Vec<BlockId>,
+    index: FxHashMap<BlockId, usize>,
+    parent: Vec<Option<usize>>,
+}
+impl ImmediatePostdominators {
+    fn build(cfg: &ControlFlowGraph) -> Self {
+        let mut blocks: Vec<_> = cfg.blocks.keys().copied().collect();
+        blocks.sort_unstable();
+        let count = blocks.len();
+        let root = count;
+        let index: FxHashMap<_, _> = blocks.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+        let exits: FxHashSet<_> = cfg.exits.iter().copied().collect();
+        let mut reverse = vec![Vec::new(); count + 1];
+        let mut incoming = vec![Vec::new(); count + 1];
+        for (i, &block) in blocks.iter().enumerate() {
+            for &successor in cfg.successors(block) {
+                if let Some(&j) = index.get(&successor) {
+                    reverse[j].push(i);
+                    incoming[i].push(j);
+                }
+            }
+            if cfg.successors(block).is_empty() || exits.contains(&block) {
+                reverse[root].push(i);
+                incoming[i].push(root);
+            }
+        }
+        let mut seen = vec![false; count + 1];
+        let mut order = Vec::with_capacity(count + 1);
+        let mut pending = vec![(root, 0usize)];
+        seen[root] = true;
+        while let Some((node, offset)) = pending.last_mut() {
+            if let Some(&next) = reverse[*node].get(*offset) {
+                *offset += 1;
+                if !seen[next] {
+                    seen[next] = true;
+                    pending.push((next, 0));
+                }
+            } else {
+                order.push(*node);
+                pending.pop();
+            }
+        }
+        order.reverse();
+        let mut rank = vec![usize::MAX; count + 1];
+        for (i, &node) in order.iter().enumerate() {
+            rank[node] = i;
+        }
+        let mut parents = vec![usize::MAX; count + 1];
+        parents[root] = root;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &node in order.iter().skip(1) {
+                let mut next = None;
+                for &predecessor in &incoming[node] {
+                    if parents[predecessor] == usize::MAX {
+                        continue;
+                    }
+                    next = Some(match next {
+                        None => predecessor,
+                        Some(mut left) => {
+                            let mut right = predecessor;
+                            while left != right {
+                                while rank[left] > rank[right] {
+                                    left = parents[left];
+                                }
+                                while rank[right] > rank[left] {
+                                    right = parents[right];
+                                }
+                            }
+                            left
+                        }
+                    });
+                }
+                if let Some(next) = next
+                    && parents[node] != next
+                {
+                    parents[node] = next;
+                    changed = true;
+                }
+            }
+        }
+        Self {
+            blocks,
+            index,
+            parent: parents
+                .into_iter()
+                .map(|p| (p != usize::MAX).then_some(p))
+                .collect(),
+        }
     }
 }
 

@@ -178,6 +178,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
     }
 
     pub(super) fn deferred_fact(&mut self, value: ValueRef, origin: OriginId) {
+        // A derived seed's native value is provenance, never a deferred result.
+        if self.derived_array_origin(origin) {
+            return;
+        }
         let Some(readers) = self.deferred.readers.get(&value) else {
             return;
         };
