@@ -357,6 +357,12 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
             .coercion_receiver(api, call)
             .and_then(|receiver| self.receivers.instance_class(receiver, &self.facts));
         let class = class.map(|class| (class, self.receivers.instance_field_masks(class)));
+        let descriptor_class = self
+            .facts
+            .property_descriptor_receiver(api, call)
+            .and_then(|receiver| self.receivers.instance_class(receiver, &self.facts));
+        let descriptor_class =
+            descriptor_class.map(|class| (class, self.receivers.instance_field_masks(class)));
         self.source_callbacks(
             api,
             call,
@@ -364,7 +370,10 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
             self.facts
                 .coercion_targets(api, call, class)
                 .into_iter()
-                .chain(self.facts.proxy_introspection_targets(api, call, class))
+                .chain(
+                    self.facts
+                        .proxy_introspection_targets(api, call, class, descriptor_class),
+                )
                 .chain(self.facts.object_enumeration_targets(api, call))
                 .chain(self.facts.sync_iterator_targets(api, call)),
             out,

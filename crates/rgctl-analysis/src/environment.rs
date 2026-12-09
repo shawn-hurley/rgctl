@@ -673,9 +673,80 @@ impl ParsedSourceFile {
                 }
             }
         }
+        let mut checks = 0usize;
+        if let Some(projected) = self.ecmascript_projection(language, source) {
+            'getter_calls: for procedure in procedures {
+                for call in &procedure.operands.calls {
+                    if call.kind != InvocationKind::Call {
+                        continue;
+                    }
+                    let Some(callee_value) =
+                        procedure.operands.expressions.get(call.callee.0 as usize)
+                    else {
+                        continue;
+                    };
+                    if callee_value.span.is_some()
+                        || callee_value.kind != ExpressionKind::Unknown
+                        || !call
+                            .arguments
+                            .slice(&procedure.operands.arguments)
+                            .is_some_and(|arguments| arguments.is_empty())
+                    {
+                        continue;
+                    }
+                    let Some(result) = procedure.operands.expressions.get(call.result.0 as usize)
+                    else {
+                        continue;
+                    };
+                    if result.span != Some(call.span) {
+                        continue;
+                    }
+                    let Some(getters) = projected.getters.get(&call.span) else {
+                        continue;
+                    };
+                    let Some(receiver) = call
+                        .receiver
+                        .and_then(|receiver| {
+                            procedure.operands.expressions.get(receiver.0 as usize)
+                        })
+                        .and_then(|receiver| receiver.span)
+                    else {
+                        continue;
+                    };
+                    for getter in getters {
+                        if checks >= limits.max_checks {
+                            output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
+                            break 'getter_calls;
+                        }
+                        checks += 1;
+                        if getter.receiver != (receiver.start, receiver.end) {
+                            continue;
+                        }
+                        let definition = OperandSpan {
+                            start: getter.getter.0,
+                            end: getter.getter.1,
+                        };
+                        if let Some(&callee) = callable_spans.get(&definition) {
+                            // Only the hidden method value carries getter
+                            // identity. The read result receives actual returns.
+                            output.callables.push(EnvironmentCallable {
+                                value: ValueRef {
+                                    function: procedure.id,
+                                    expression: call.callee,
+                                },
+                                callee,
+                            });
+                        } else {
+                            output
+                                .diagnostics
+                                .push(EnvironmentDiagnostic::MissingCallableDefinition(definition));
+                        }
+                    }
+                }
+            }
+        }
         let mut stores: HashMap<EnvironmentBinding, Vec<ValueRef>> = HashMap::new();
         let mut reads: HashMap<EnvironmentBinding, Vec<ValueRef>> = HashMap::new();
-        let mut checks = 0usize;
         for p in procedures {
             for f in &p.operands.formals {
                 if let Some(at) = p

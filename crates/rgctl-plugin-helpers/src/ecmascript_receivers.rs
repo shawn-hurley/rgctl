@@ -82,12 +82,10 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
         let mut assignments = HashMap::new();
         // SourceFacts supplies the one parent-before-child node inventory.
         for node in facts.nodes() {
-            if classes.contains_key(&node.start_byte())
-                && matches!(
-                    node.kind(),
-                    "class" | "class_declaration" | "abstract_class_declaration"
-                )
-            {
+            if matches!(
+                node.kind(),
+                "class" | "class_declaration" | "abstract_class_declaration"
+            ) {
                 class_nodes.insert(node.start_byte(), node);
             }
             let inherited = node
@@ -104,7 +102,7 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
                     .filter(|p| p.kind() == "class_body")
                     .and_then(|p| p.parent())
                     .map(|p| p.start_byte())
-                    .filter(|at| classes.contains_key(at)),
+                    .filter(|at| class_nodes.contains_key(at)),
                 _ => inherited,
             };
             contexts.insert(node.id(), owner);
@@ -180,7 +178,7 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
                 && let Some(owner) = owner
                 && let Some(property) = node
                     .child_by_field_name("left")
-                    .and_then(|n| Self::this_property(n, source))
+                    .and_then(|n| Self::this_property(n, facts))
             {
                 let proven = class_nodes.get(&owner).is_some_and(|&class| {
                     Self::same_method_bind(node, source, property.as_ref(), class, facts)
@@ -216,37 +214,8 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
         }
         let mut bases = HashMap::new();
         for (&owner, &class) in &class_nodes {
-            let mut cursor = class.walk();
-            let Some(heritage) = class
-                .named_children(&mut cursor)
-                .find(|n| n.kind() == "class_heritage")
-            else {
-                continue;
-            };
-            let mut cursor = heritage.walk();
-            let base = heritage
-                .named_children(&mut cursor)
-                .find(|n| n.kind() != "implements_clause");
-            let Some(mut base) = base else {
-                continue;
-            };
-            if base.kind() == "extends_clause" {
-                let mut cursor = base.walk();
-                let Some(value) = base
-                    .child_by_field_name("value")
-                    .or_else(|| base.named_children(&mut cursor).next())
-                else {
-                    continue;
-                };
-                base = value;
-            }
-            if let CallableProof::Source {
-                declaration,
-                is_class: true,
-                ..
-            } = facts.callee(unparen(base))
-            {
-                bases.insert(owner, declaration);
+            if let Some(base) = facts.source_class_base(class) {
+                bases.insert(owner, base);
             }
         }
         Self {
@@ -279,15 +248,11 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
             }
             member = unparen(initializer);
         }
-        if member.kind() != "member_expression" {
+        if !matches!(member.kind(), "member_expression" | "subscript_expression") {
             return None;
         }
         let object = unparen(member.child_by_field_name("object")?);
-        let property = member.child_by_field_name("property")?;
-        if property.kind() != "property_identifier" {
-            return None;
-        }
-        let property = Self::member_name(property, source)?;
+        let property = facts.public_property_name(member)?;
         let property = property.as_ref();
         if !matches!(object.kind(), "this" | "super")
             && facts.property_mutated(object, Some(property))
@@ -299,8 +264,7 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
         if object.kind() != "super" {
             if !static_receiver
                 && self
-                    .field_slots
-                    .get(&owner)
+                    .member_field_masks(class, member, facts)
                     .is_some_and(|slots| slots.contains_key(property))
             {
                 return Some(ReceiverSelection::Blocked);
@@ -363,7 +327,17 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
         else {
             return None;
         };
-        (!self.replacing.contains(&declaration.start_byte())).then_some(declaration)
+        let mut owner = declaration;
+        for _ in 0..32 {
+            if self.replacing.contains(&owner.start_byte()) {
+                return None;
+            }
+            let Some(base) = self.bases.get(&owner.start_byte()) else {
+                return Some(declaration);
+            };
+            owner = *base;
+        }
+        None
     }
     fn class_receiver(
         &self,
@@ -397,6 +371,29 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
         };
         Some((class, static_receiver))
     }
+    fn member_field_masks(
+        &self,
+        class: Node<'tree>,
+        reference: Node<'tree>,
+        facts: &SourceFacts<'tree, '_>,
+    ) -> Option<&HashMap<String, FieldMask>> {
+        let Some(name) = facts.public_property_name(reference) else {
+            return self.instance_field_masks(class);
+        };
+        let mut owner = class;
+        for _ in 0..32 {
+            if let Some(masks) = self.instance_field_masks(owner)
+                && masks.contains_key(name.as_ref())
+            {
+                return Some(masks);
+            }
+            let Some(base) = self.bases.get(&owner.start_byte()) else {
+                break;
+            };
+            owner = *base;
+        }
+        None
+    }
     pub(crate) fn accessor_effects(
         &self,
         facts: &SourceFacts<'tree, '_>,
@@ -407,7 +404,12 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
             .filter(|n| matches!(n.kind(), "member_expression" | "subscript_expression"))
         {
             if let Some((class, static_receiver)) = self.class_receiver(reference, facts, true) {
-                effects.extend(facts.class_accessor_effects(class, reference, static_receiver));
+                effects.extend(facts.class_accessor_effects(
+                    class,
+                    reference,
+                    static_receiver,
+                    self.member_field_masks(class, reference, facts),
+                ));
             }
         }
         effects
@@ -421,24 +423,23 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
             _ => None,
         }
     }
-    fn this_property<'source>(
-        member: Node<'_>,
-        source: &'source [u8],
-    ) -> Option<Cow<'source, str>> {
-        if member.kind() != "member_expression"
-            || member.child_by_field_name("object")?.kind() != "this"
+    fn this_property(
+        member: Node<'tree>,
+        facts: &SourceFacts<'tree, '_>,
+    ) -> Option<Cow<'tree, str>> {
+        if !matches!(member.kind(), "member_expression" | "subscript_expression")
+            || unparen(member.child_by_field_name("object")?).kind() != "this"
         {
             return None;
         }
-        Self::member_name(member.child_by_field_name("property")?, source)
+        facts.field_write_name(member)
     }
-
     fn same_method_bind(
-        assignment: Node<'_>,
+        assignment: Node<'tree>,
         source: &[u8],
         property: &str,
-        class: Node<'_>,
-        facts: &SourceFacts<'_, '_>,
+        class: Node<'tree>,
+        facts: &SourceFacts<'tree, '_>,
     ) -> bool {
         let Some(call) = assignment.child_by_field_name("right") else {
             return false;
@@ -457,7 +458,7 @@ impl<'s, 'tree> ReceiverTargets<'s, 'tree> {
                 != Some("bind")
             || bind
                 .child_by_field_name("object")
-                .and_then(|member| Self::this_property(member, source))
+                .and_then(|member| Self::this_property(member, facts))
                 .as_deref()
                 != Some(property)
         {

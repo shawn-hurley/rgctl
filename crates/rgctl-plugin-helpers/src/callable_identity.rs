@@ -524,6 +524,14 @@ pub fn symbol(mut symbol: Symbol, node: Node<'_>, source: &[u8], policy: Policy)
         || matches!(policy, Policy::Rust | Policy::Typescript)
         || (policy == Policy::C && declaration);
     if !needs_tuple {
+        if policy == Policy::Javascript
+            && node.kind() == "method_definition"
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "class_body")
+        {
+            symbol = ecmascript_class_facet(symbol, node, source, policy, "", declaration);
+        }
         return ecmascript_object_body(symbol, node, policy);
     }
 
@@ -643,56 +651,76 @@ pub fn symbol(mut symbol: Symbol, node: Node<'_>, source: &[u8], policy: Policy)
         }
         symbol.override_identity = Some(tuple.into_boxed_str());
     } else if policy == Policy::Typescript {
-        let mut cursor = node.walk();
-        let mut is_static = false;
-        let mut excluded = symbol.name.starts_with('#') || symbol.name == "constructor";
-        for child in node.children(&mut cursor) {
-            is_static |= child.kind() == "static";
-            excluded |= matches!(child.kind(), "get" | "set")
-                || (child.kind() == "accessibility_modifier" && text(child, source) == "private");
-        }
-        let named_member = matches!(
-            node.kind(),
-            "method_definition" | "method_signature" | "abstract_method_signature"
-        ) && node.child_by_field_name("name").is_some_and(|name| {
-            matches!(name.kind(), "property_identifier" | "identifier")
-                && text(name, source) != "constructor"
-        });
-        let identity = if declaration {
-            format!(
-                "declaration:{tuple}->{}",
-                symbol
-                    .return_type
-                    .as_deref()
-                    .unwrap_or("unknown")
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
-            )
-        } else {
-            "implementation".into()
-        };
-        // Instance IDs are already public identities. Only the static facet is
-        // new; TS permits both modes with exactly the same member spelling.
-        symbol.identity_discriminator = Some(if is_static {
-            format!("static:{identity}").into_boxed_str()
-        } else {
-            identity.into_boxed_str()
-        });
-        symbol.override_identity = Some(Box::from(if named_member && !excluded {
-            if is_static { "static" } else { "instance" }
-        } else {
-            ""
-        }));
+        symbol = ecmascript_class_facet(symbol, node, source, policy, &tuple, declaration);
     }
     ecmascript_object_body(symbol, node, policy)
+}
+
+fn ecmascript_class_facet(
+    mut symbol: Symbol,
+    node: Node<'_>,
+    source: &[u8],
+    policy: Policy,
+    tuple: &str,
+    declaration: bool,
+) -> Symbol {
+    let mut cursor = node.walk();
+    let mut is_static = false;
+    let mut excluded = symbol.name.starts_with('#') || symbol.name == "constructor";
+    for child in node.children(&mut cursor) {
+        is_static |= child.kind() == "static";
+        excluded |= matches!(child.kind(), "get" | "set")
+            || (child.kind() == "accessibility_modifier" && text(child, source) == "private");
+    }
+    let named_member = matches!(
+        node.kind(),
+        "method_definition" | "method_signature" | "abstract_method_signature"
+    ) && node.child_by_field_name("name").is_some_and(|name| {
+        matches!(name.kind(), "property_identifier" | "identifier")
+            && text(name, source) != "constructor"
+    });
+    let identity = if declaration {
+        format!(
+            "declaration:{tuple}->{}",
+            symbol
+                .return_type
+                .as_deref()
+                .unwrap_or("unknown")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        )
+    } else {
+        "implementation".into()
+    };
+    // Instance IDs are already public identities. Only the static facet is
+    // new; TS permits both modes with exactly the same member spelling.
+    symbol.identity_discriminator = if is_static {
+        Some(format!("static:{identity}").into_boxed_str())
+    } else if policy == Policy::Typescript {
+        Some(identity.into_boxed_str())
+    } else {
+        // Preserve existing JavaScript instance identities. Its static
+        // member facet needs the same distinction already used by TS.
+        symbol.identity_discriminator
+    };
+    symbol.override_identity = Some(Box::from(if named_member && !excluded {
+        if is_static { "static" } else { "instance" }
+    } else {
+        ""
+    }));
+    symbol
 }
 
 fn ecmascript_object_body(mut symbol: Symbol, node: Node<'_>, policy: Policy) -> Symbol {
     if matches!(policy, Policy::Javascript | Policy::Typescript)
         && has_body(node)
-        && node.kind() == "method_definition"
-        && node.parent().is_some_and(|parent| parent.kind() == "object")
+        && (node.kind() == "method_definition"
+            && node.parent().is_some_and(|parent| parent.kind() == "object")
+            || matches!(node.kind(), "function_expression" | "generator_function" | "arrow_function")
+                && node.parent().is_some_and(|parent| parent.kind() == "pair"
+                    && parent.parent().is_some_and(|object| object.kind() == "object")
+                    && parent.child_by_field_name("value").is_some_and(|value| value.id() == node.id())))
         && !crate::qualified_names::is_anonymous_callable(&symbol.name)
         // These computed names already use the unqualified ordinal stream.
         && !(symbol.qualified_name.is_none() && symbol.name.contains('.'))
@@ -853,19 +881,57 @@ pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]
         if indices.len() > 1 {
             indices.sort_by_key(|i| symbols[*i].start_byte.unwrap_or(0));
             if policy.dynamic() {
-                let len = indices.len();
-                for (ordinal, &index) in indices.iter().enumerate() {
-                    if ordinal > 0 {
-                        symbols[index].identity_discriminator =
-                            Some(format!("definition:{ordinal}").into_boxed_str());
+                if policy == Policy::Javascript {
+                    // Redefinition is local to a class-member facet. Equal
+                    // display/QNames do not make instance/static slots replace
+                    // one another, or consume another facet's definition IDs.
+                    let mut facets: [Vec<usize>; 2] = Default::default();
+                    for &index in indices.iter() {
+                        let symbol = &symbols[index];
+                        let facet = if symbol
+                            .identity_discriminator_str()
+                            .is_some_and(|identity| identity.starts_with("static:"))
+                        {
+                            0
+                        } else {
+                            1
+                        };
+                        facets[facet].push(index);
                     }
-                    symbols[index].override_identity = Some(Box::from(""));
-                    symbols[index].superseded_definition = ordinal + 1 < len;
+                    for facet in facets {
+                        finish_dynamic_definitions(&facet, symbols, true);
+                    }
+                } else {
+                    finish_dynamic_definitions(indices, symbols, false);
                 }
             }
         }
     }
     finish_relations_indexed(policy, symbols, relations, &groups);
+}
+
+fn finish_dynamic_definitions(indices: &[usize], symbols: &mut [Symbol], ecmascript: bool) {
+    let len = indices.len();
+    for (ordinal, &index) in indices.iter().enumerate() {
+        let symbol = &mut symbols[index];
+        if ordinal > 0 {
+            let facet = if ecmascript
+                && symbol
+                    .identity_discriminator_str()
+                    .is_some_and(|identity| identity.starts_with("static:"))
+            {
+                "static:"
+            } else {
+                ""
+            };
+            symbol.identity_discriminator =
+                Some(format!("{facet}definition:{ordinal}").into_boxed_str());
+        }
+        if !ecmascript || !matches!(symbol.override_identity_str(), Some("static" | "instance")) {
+            symbol.override_identity = Some(Box::from(""));
+        }
+        symbol.superseded_definition = ordinal + 1 < len;
+    }
 }
 
 /// Finalize relation endpoints from already-finalized, borrowed symbols.

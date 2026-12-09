@@ -312,7 +312,10 @@ enum Function {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Unknown,
-    Nullish,
+    Null,
+    Undefined,
+    /// Exact source-derived unsigned scalar, with no fabricated source node.
+    Unsigned(u64),
     Namespace(&'static str),
     Builtin(StandardCallable),
     Function(Function),
@@ -323,6 +326,11 @@ enum Kind {
     Proxy,
     Symbol(&'static str),
     UniqueSymbol(usize),
+}
+impl Kind {
+    fn is_nullish(self) -> bool {
+        matches!(self, Self::Null | Self::Undefined)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Root {
@@ -443,6 +451,8 @@ impl Catalog {
 #[derive(Clone, Copy)]
 enum Descriptor {
     Data(usize, Option<bool>),
+    /// Generated data property, distinct from a source expression reference.
+    Unsigned(u64, Option<bool>),
     Unknown,
     Accessor {
         get: Option<usize>,
@@ -809,14 +819,21 @@ pub fn standard_callable_value_spans(
     source: &[u8],
     semantics: &'static rgctl_plugin_api::LanguageSemantics,
 ) -> Vec<StandardCallableSpan> {
+    native_source_projection(root, source, semantics).standard_values
+}
+pub(crate) fn native_source_projection(
+    root: Node<'_>,
+    source: &[u8],
+    semantics: &'static rgctl_plugin_api::LanguageSemantics,
+) -> crate::ecmascript::NativeSourceProjection {
     if !matches!(semantics.id, "javascript" | "typescript") {
-        return Vec::new();
+        return Default::default();
     }
     let mut lexical = rgctl_plugin_api::LexicalCallTargets::with_semantics(semantics);
     let mut pending = vec![(root, 0usize)];
     while let Some((node, depth)) = pending.pop() {
         if depth > MAX_DEPTH {
-            return Vec::new();
+            return Default::default();
         }
         lexical.observe(node, source);
         let mut cursor = node.walk();
@@ -825,7 +842,10 @@ pub fn standard_callable_value_spans(
         }
     }
     let visibility = lexical.value_visibility();
-    SourceFacts::new(root, source, &visibility, &[])
+    let facts = SourceFacts::new(root, source, &visibility, &[]);
+    let receivers =
+        crate::ecmascript_receivers::ReceiverTargets::new(&facts, source, &[], &visibility);
+    let standard_values = facts
         .standard_values()
         .filter_map(|(node, callable)| {
             Some(StandardCallableSpan {
@@ -834,7 +854,50 @@ pub fn standard_callable_value_spans(
                 callable,
             })
         })
-        .collect()
+        .collect();
+    let source_span = |node: Node<'_>| {
+        Some((
+            u32::try_from(node.start_byte()).ok()?,
+            u32::try_from(node.end_byte()).ok()?,
+        ))
+    };
+    let mut getters: Vec<_> = facts
+        .accessor_effects()
+        .iter()
+        .copied()
+        .chain(receivers.accessor_effects(&facts))
+        .filter(|effect| effect.kind == AccessorKind::Get)
+        .filter_map(|effect| {
+            if !matches!(
+                effect.site.kind(),
+                "member_expression" | "subscript_expression"
+            ) {
+                return None;
+            }
+            // Native value invocation currently captures pure reads only;
+            // compound/update Get+Set completion remains a separate contract.
+            if accessor_operations(effect.site) != (true, false) {
+                return None;
+            }
+            let receiver = effect.site.child_by_field_name("object")?;
+            // Super's actual receiver is implicit this, not its syntax value.
+            // Preserve the existing unresolved native contract until supplied.
+            if receiver.kind() == "super" {
+                return None;
+            }
+            Some(crate::ecmascript::GetterReadSpan {
+                read: source_span(effect.site)?,
+                getter: source_span(effect.target)?,
+                receiver: source_span(receiver)?,
+            })
+        })
+        .collect();
+    getters.sort_by_key(|getter| (getter.read, getter.getter, getter.receiver));
+    getters.dedup();
+    crate::ecmascript::NativeSourceProjection {
+        standard_values,
+        getters,
+    }
 }
 
 fn erased_type(node: Node<'_>) -> bool {
@@ -961,6 +1024,57 @@ fn runtime_value(node: Node<'_>) -> bool {
     true
 }
 
+fn accessor_operations(node: Node<'_>) -> (bool, bool) {
+    let mut parent = node.parent();
+    for _ in 0..64 {
+        let Some(wrapper) = parent else {
+            return (false, false);
+        };
+        let inner = crate::ecmascript_receivers::unparen(wrapper);
+        if inner.id() == wrapper.id() {
+            break;
+        }
+        if inner.id() != node.id() {
+            return (false, false);
+        }
+        parent = wrapper.parent();
+    }
+    let Some(parent) = parent else {
+        return (false, false);
+    };
+    if crate::ecmascript_receivers::unparen(parent).id() != parent.id() {
+        return (false, false);
+    }
+    let left = parent
+        .child_by_field_name("left")
+        .is_some_and(|left| crate::ecmascript_receivers::unparen(left).id() == node.id());
+    if matches!(parent.kind(), "array_pattern" | "rest_pattern")
+        || parent.kind() == "pair_pattern"
+            && parent
+                .child_by_field_name("value")
+                .is_some_and(|value| crate::ecmascript_receivers::unparen(value).id() == node.id())
+        || left
+            && matches!(
+                parent.kind(),
+                "for_in_statement" | "assignment_pattern" | "object_assignment_pattern"
+            )
+        || parent.kind() == "unary_expression"
+            && parent
+                .child(0)
+                .is_some_and(|token| token.kind() == "delete")
+    {
+        return (false, false);
+    }
+    if left && parent.kind() == "assignment_expression" {
+        return (false, true);
+    }
+    if left && parent.kind() == "augmented_assignment_expression"
+        || parent.kind() == "update_expression"
+    {
+        return (true, true);
+    }
+    (true, false)
+}
 fn simple_string<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     let value = text(node, source);
     if matches!(node.kind(), "string" | "template_string")
@@ -978,6 +1092,9 @@ impl<'a, 'v> Index<'a, 'v> {
         self.ids.get(&node.id()).copied()
     }
     fn proxy_operands(&self, proxy: Value) -> Option<(Value, Value)> {
+        self.proxy_operands_except(proxy, None)
+    }
+    fn proxy_operands_except(&self, proxy: Value, except: Option<usize>) -> Option<(Value, Value)> {
         if proxy.kind != Kind::Proxy {
             return None;
         }
@@ -987,7 +1104,12 @@ impl<'a, 'v> Index<'a, 'v> {
         // Unknown calls receiving the proxy may invoke traps and invalidate
         // their handler proof. A written proxy property is not its internal
         // target/handler slot, so keyed writes alone do not erase identity.
-        if self.changes.all.contains_key(&Root::Node(id)) {
+        if self
+            .changes
+            .all
+            .get(&Root::Node(id))
+            .is_some_and(|mutation| mutation.applies(except))
+        {
             return None;
         }
         let args = self.arguments.get(&id)?;
@@ -1061,6 +1183,7 @@ impl<'a, 'v> Index<'a, 'v> {
         }
     }
     fn expression_key(&self, node: Node<'_>) -> Option<Key<'a>> {
+        let node = crate::ecmascript_receivers::unparen(node);
         if let Some(s) = self.string_key(node) {
             return Some(Key::Name(s));
         }
@@ -1078,7 +1201,15 @@ impl<'a, 'v> Index<'a, 'v> {
                 return Some(Key::Name(Cow::Borrowed(digits)));
             }
         }
-        match self.value(node).kind {
+        let value = self.value(node);
+        if value.kind == Kind::Instance(Proto::String)
+            && let (Some(Root::Node(producer)), Some(at)) = (value.root, self.node_id(node))
+            && let Some(key) = self.string_key(self.nodes[producer].node)
+            && self.constant_value_ready(at, at)
+        {
+            return Some(Key::Name(key));
+        }
+        match value.kind {
             Kind::Symbol(symbol) => Some(Key::Symbol(symbol)),
             Kind::UniqueSymbol(symbol) => Some(Key::UniqueSymbol(symbol)),
             _ => None,
@@ -1146,7 +1277,7 @@ impl<'a, 'v> Index<'a, 'v> {
                             &Key::Name(Cow::Borrowed("undefined")),
                         ))
             {
-                Value::node(Kind::Nullish, id)
+                Value::node(Kind::Undefined, id)
             } else {
                 Value::UNKNOWN
             };
@@ -1385,10 +1516,28 @@ impl<'a, 'v> Index<'a, 'v> {
                 Kind::Instance(proto) => value = Value::proto(proto),
                 Kind::Object => value = Value::proto(Proto::Object),
                 Kind::UniqueSymbol(_) => value = Value::proto(Proto::Symbol),
+                Kind::Unsigned(_) => value = Value::proto(Proto::Number),
                 _ => return Value::UNKNOWN,
             }
         }
         Value::UNKNOWN
+    }
+    fn slot_prototype(&self, owner: Value, source: usize) -> Value {
+        let next = self.values[source];
+        if matches!(owner.root, Some(Root::FunctionPrototype(class)) if source_function(self.nodes[class].node) == Some(Function::Class))
+            && let Value {
+                kind: Kind::Function(Function::Class),
+                root: Some(Root::Node(base)),
+            } = next
+        {
+            // Same ordinary prototype value as an actual Base.prototype read;
+            // static constructor inheritance instead retains Base itself.
+            return Value {
+                kind: Kind::Instance(Proto::Object),
+                root: Some(Root::FunctionPrototype(base)),
+            };
+        }
+        next
     }
     fn get_prototype(&self, value: Value) -> Value {
         if let Some(root) = value.root
@@ -1397,7 +1546,7 @@ impl<'a, 'v> Index<'a, 'v> {
             return if self.changes.all.contains_key(&root) {
                 Value::UNKNOWN
             } else {
-                self.values[prototype]
+                self.slot_prototype(value, prototype)
             };
         }
         if value.kind == Kind::Function(Function::Class)
@@ -1443,18 +1592,19 @@ impl<'a, 'v> Index<'a, 'v> {
                 _ => Proto::Function,
             }),
             Kind::Prototype(proto) => proto.parent().map(Value::proto).unwrap_or(Value {
-                kind: Kind::Nullish,
+                kind: Kind::Null,
                 root: None,
             }),
             Kind::Instance(proto) => Value::proto(proto),
             Kind::UniqueSymbol(_) => Value::proto(Proto::Symbol),
+            Kind::Unsigned(_) => Value::proto(Proto::Number),
             Kind::Object | Kind::Namespace(_) => Value::proto(Proto::Object),
             _ => Value::UNKNOWN,
         }
     }
     fn argument(&self, args: &[usize], index: usize) -> Value {
         args.get(index).map(|i| self.values[*i]).unwrap_or(Value {
-            kind: Kind::Nullish,
+            kind: Kind::Undefined,
             root: None,
         })
     }
@@ -1607,7 +1757,8 @@ impl<'a, 'v> Index<'a, 'v> {
                 let value = self.argument(args, 0);
                 return match value.kind {
                     Kind::UniqueSymbol(_) => instance(Proto::Symbol),
-                    Kind::Nullish => instance(Proto::Object),
+                    Kind::Unsigned(_) => instance(Proto::Number),
+                    Kind::Null | Kind::Undefined => instance(Proto::Object),
                     Kind::Unknown => Value::UNKNOWN,
                     _ => value,
                 };
@@ -1732,7 +1883,10 @@ impl<'a, 'v> Index<'a, 'v> {
             }
             if matches!(
                 self.argument(args, 0).kind,
-                Kind::Instance(Proto::RegExp) | Kind::Instance(Proto::String) | Kind::Nullish
+                Kind::Instance(Proto::RegExp)
+                    | Kind::Instance(Proto::String)
+                    | Kind::Null
+                    | Kind::Undefined
             ) {
                 return instance(Proto::RegExpIterator);
             }
@@ -1758,7 +1912,7 @@ impl<'a, 'v> Index<'a, 'v> {
         }
         if matches!(name, "Array.from" | "Array.of") {
             return if matches!(receiver.kind,Kind::Builtin(a) if a.qualified_name()=="Array")
-                || matches!(receiver.kind, Kind::Nullish)
+                || matches!(receiver.kind, Kind::Null | Kind::Undefined)
             {
                 instance(Proto::Array)
             } else {
@@ -1982,13 +2136,13 @@ impl<'a, 'v> Index<'a, 'v> {
                 id,
             ),
             "true" | "false" => Value::node(Kind::Instance(Proto::Boolean), id),
-            "null" => Value::node(Kind::Nullish, id),
+            "null" => Value::node(Kind::Null, id),
             "unary_expression"
                 if node
                     .child_by_field_name("operator")
                     .is_some_and(|operator| operator.kind() == "void") =>
             {
-                Value::node(Kind::Nullish, id)
+                Value::node(Kind::Undefined, id)
             }
             "parenthesized_expression"
             | "as_expression"
@@ -2026,7 +2180,7 @@ impl<'a, 'v> Index<'a, 'v> {
                             .and_then(|n| n.child_by_field_name("object"))
                             .map(|n| self.value(n))
                             .unwrap_or(Value {
-                                kind: Kind::Nullish,
+                                kind: Kind::Undefined,
                                 root: None,
                             });
                         self.result(
@@ -2141,6 +2295,21 @@ impl<'a, 'v> Index<'a, 'v> {
     fn build_slots(&mut self) {
         self.slots.clear();
         for (id, record) in self.nodes.iter().enumerate() {
+            if let Some(items) = self.array_items.get(&id) {
+                let mut slots = Slots::default();
+                slots.known.insert(
+                    Key::Name(Cow::Borrowed("length")),
+                    Descriptor::Unsigned(items.len() as u64, Some(false)),
+                );
+                for (position, &item) in items.iter().enumerate() {
+                    slots.known.insert(
+                        Key::Name(Cow::Owned(position.to_string())),
+                        Descriptor::Data(item, Some(true)),
+                    );
+                }
+                self.slots.insert(Root::Node(id), slots);
+                continue;
+            }
             if record.node.kind() == "call_expression"
                 && matches!(self.child_value(record.node, "function").kind, Kind::Builtin(api) if api.qualified_name() == "Object.create")
                 && let Some(arguments) = self.arguments.get(&id)
@@ -2217,15 +2386,42 @@ impl<'a, 'v> Index<'a, 'v> {
                 Descriptor::Data(id, Some(false)),
             );
             let mut cursor = record.node.walk();
-            if record
+            if let Some(heritage) = record
                 .node
                 .named_children(&mut cursor)
-                .any(|node| node.kind() == "class_heritage")
+                .find(|node| node.kind() == "class_heritage")
             {
-                // Inherited source descriptors are selected by class eligibility;
-                // an absent local slot is not proof of an intrinsic inherited slot.
-                static_slots.opaque = true;
-                prototype_slots.opaque = true;
+                let mut cursor = heritage.walk();
+                let base = heritage
+                    .named_children(&mut cursor)
+                    .find(|node| node.kind() != "implements_clause")
+                    .and_then(|base| {
+                        if base.kind() == "extends_clause" {
+                            base.child_by_field_name("value")
+                                .or_else(|| base.named_child(0))
+                        } else {
+                            Some(base)
+                        }
+                    })
+                    .and_then(|base| self.node_id(base));
+                if let Some(base) = base.filter(|&base| {
+                    matches!(
+                        self.values[base],
+                        Value {
+                            kind: Kind::Function(Function::Class),
+                            root: Some(Root::Node(_))
+                        }
+                    )
+                }) {
+                    // One source hierarchy for static/prototype descriptors and
+                    // receiver eligibility. The link is an existing expression,
+                    // never a fabricated Base.prototype source node.
+                    static_slots.prototype = Some(base);
+                    prototype_slots.prototype = Some(base);
+                } else {
+                    static_slots.opaque = true;
+                    prototype_slots.opaque = true;
+                }
             }
             if let Some(body) = record.node.child_by_field_name("body") {
                 let mut cursor = body.walk();
@@ -2335,6 +2531,7 @@ fn iterator_proto(proto: Proto) -> bool {
 }
 impl<'a, 'v> Index<'a, 'v> {
     fn collect_changes(&mut self) {
+        let mut array_call_taints = Vec::new();
         let mut aliases: HashMap<Span, Vec<Span>> = HashMap::new();
         let mut producers: HashMap<Span, Vec<usize>> = self
             .initializers
@@ -2527,8 +2724,46 @@ impl<'a, 'v> Index<'a, 'v> {
                 };
                 let args = self.arguments.get(&id).map(Vec::as_slice).unwrap_or(&[]);
                 let callee = self.child_value(node, "function");
+                if let Some(receiver) = node
+                    .child_by_field_name("function")
+                    .map(crate::ecmascript_receivers::unparen)
+                    .and_then(|callee| callee.child_by_field_name("object"))
+                    .map(|receiver| self.value(receiver))
+                    && let Some(root @ Root::Node(array)) = receiver.root
+                    && self.array_items.contains_key(&array)
+                {
+                    array_call_taints.push((root, mutation_site));
+                }
                 if let Kind::Builtin(api) = callee.kind {
                     let name = api.qualified_name();
+                    let precise_property_effect = matches!(
+                        name,
+                        "Object.setPrototypeOf"
+                            | "Reflect.setPrototypeOf"
+                            | "Object.freeze"
+                            | "Object.seal"
+                            | "Object.preventExtensions"
+                            | "Reflect.preventExtensions"
+                            | "Object.defineProperty"
+                            | "Reflect.defineProperty"
+                            | "Reflect.set"
+                            | "Reflect.deleteProperty"
+                            | "Object.assign"
+                            | "Object.defineProperties"
+                    );
+                    for (position, &argument) in args.iter().enumerate() {
+                        // Existing property operations already describe their
+                        // target writes. Other array actuals may escape, even
+                        // through adapters; do not guess effective positions.
+                        if precise_property_effect && position == 0 {
+                            continue;
+                        }
+                        if let Some(root @ Root::Node(array)) = self.values[argument].root
+                            && self.array_items.contains_key(&array)
+                        {
+                            array_call_taints.push((root, mutation_site));
+                        }
+                    }
                     if matches!(
                         name,
                         "Object.setPrototypeOf"
@@ -2631,6 +2866,45 @@ impl<'a, 'v> Index<'a, 'v> {
             {
                 self.changes.write(value.root, None, mutation_site);
             }
+        }
+        for (root, site) in array_call_taints {
+            // Qualify data/length without invalidating canonical method lookup.
+            self.changes
+                .write(Some(root), Some(Key::Name(Cow::Borrowed("length"))), site);
+        }
+        let mut extensions = Vec::new();
+        for (&root, keys) in &self.changes.keys {
+            let Root::Node(array) = root else {
+                continue;
+            };
+            let Some(items) = self.array_items.get(&array) else {
+                continue;
+            };
+            if keys.contains_key(&Key::Name(Cow::Borrowed("length"))) {
+                // Array length assignments/definitions perform their own
+                // conversion/validation. Do not pretend the RHS is stored as-is.
+                self.property_other_writes
+                    .insert((root, Key::Name(Cow::Borrowed("length"))));
+            }
+            for (key, mutation) in keys {
+                if canonical_index_key(key)
+                    .is_some_and(|index| index < u32::MAX as u64 && index >= items.len() as u64)
+                {
+                    extensions.push((root, *mutation));
+                }
+            }
+        }
+        for (root, mutation) in extensions {
+            self.changes.write(
+                Some(root),
+                Some(Key::Name(Cow::Borrowed("length"))),
+                match mutation {
+                    Mutation::Only(site) => Some(site),
+                    Mutation::MultipleOrUnknown => None,
+                },
+            );
+            self.property_other_writes
+                .insert((root, Key::Name(Cow::Borrowed("length"))));
         }
     }
 }
@@ -2856,6 +3130,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                                         if matches!(
                                             value.kind(),
                                             "identifier"
+                                                | "undefined"
                                                 | "number"
                                                 | "string"
                                                 | "true"
@@ -3232,12 +3507,16 @@ impl<'a, 'v> Index<'a, 'v> {
     fn descriptor_value(&self, descriptor: Descriptor) -> Value {
         match descriptor {
             Descriptor::Data(value, _) => self.values[value],
+            Descriptor::Unsigned(value, _) => Value {
+                kind: Kind::Unsigned(value),
+                root: None,
+            },
             Descriptor::Unknown => Value::UNKNOWN,
             Descriptor::Accessor {
                 yield_known: false, ..
             } => Value::UNKNOWN,
             Descriptor::Accessor { get: None, .. } => Value {
-                kind: Kind::Nullish,
+                kind: Kind::Undefined,
                 root: None,
             },
             Descriptor::Accessor {
@@ -3259,7 +3538,7 @@ impl<'a, 'v> Index<'a, 'v> {
             } => match self.getter_returns.get(&getter) {
                 Some(GetterReturn::Value(value)) => self.values[*value],
                 Some(GetterReturn::Undefined) => Value {
-                    kind: Kind::Nullish,
+                    kind: Kind::Undefined,
                     root: None,
                 },
                 _ => Value::UNKNOWN,
@@ -3344,6 +3623,65 @@ impl<'a, 'v> Index<'a, 'v> {
         ignore: bool,
         except: Option<usize>,
     ) -> PropertyLookup {
+        // A receiver call may mutate an array only after evaluating its callee.
+        // Reuse the indexed single-site mutation proof; do not suppress prior,
+        // mixed, argument-evaluation or other-owner effects.
+        let except = except.or_else(|| {
+            let root @ Root::Node(array) = value.root? else {
+                return None;
+            };
+            if !self.array_items.contains_key(&array) {
+                return None;
+            }
+            let Mutation::Only(call) = *self
+                .changes
+                .keys
+                .get(&root)?
+                .get(&Key::Name(Cow::Borrowed("length")))?
+            else {
+                return None;
+            };
+            let record = self.nodes.get(call)?;
+            let callee = record.node.child_by_field_name("function")?;
+            let use_site = self.nodes.get(at)?;
+            (record.node.kind() == "call_expression"
+                && record.execution_owner == use_site.execution_owner
+                && callee.start_byte() <= use_site.node.start_byte()
+                && use_site.node.end_byte() <= callee.end_byte())
+            .then_some(call)
+        });
+        if !ignore
+            && value.root.is_some_and(|root| {
+                let Root::Node(array) = root else {
+                    return false;
+                };
+                self.array_items.contains_key(&array)
+                    && self.nodes[array].execution_owner.is_none()
+                    && self.nodes[at].execution_owner.is_some_and(|owner| {
+                        self.early_invocations
+                            .get(&owner)
+                            .is_some_and(|entry| *entry < self.nodes[array].node.end_byte())
+                    })
+            })
+        {
+            // A known entry before module initialization cannot observe this
+            // literal's initial own properties. Keep the existing lifetime
+            // policy; do not turn an uninitialized captured binding into data.
+            return PropertyLookup::Unknown;
+        }
+        if !ignore
+            && canonical_index_key(key).is_some_and(|key| key < u32::MAX as u64)
+            && value.root.is_some_and(
+                |root| matches!(root, Root::Node(id) if self.array_items.contains_key(&id)),
+            )
+            && self
+                .changes
+                .blocks_except(value.root, &Key::Name(Cow::Borrowed("length")), except)
+        {
+            // Length updates may remove initial indexed properties. Updated
+            // array shapes require another proof; never reuse a stale element.
+            return PropertyLookup::Unknown;
+        }
         if !ignore && self.changes.blocks_except(value.root, key, except) {
             return value
                 .root
@@ -3368,7 +3706,9 @@ impl<'a, 'v> Index<'a, 'v> {
                             yield_known: false,
                             enumerable,
                         }),
-                        Descriptor::Data(_, _) | Descriptor::Unknown => PropertyLookup::Unknown,
+                        Descriptor::Data(_, _)
+                        | Descriptor::Unsigned(_, _)
+                        | Descriptor::Unknown => PropertyLookup::Unknown,
                     }
                 } else {
                     PropertyLookup::Known(descriptor)
@@ -3405,8 +3745,13 @@ impl<'a, 'v> Index<'a, 'v> {
             }
             if let Some(slots) = value.root.and_then(|root| self.slots.get(&root)) {
                 if let Some(prototype) = slots.prototype {
-                    let next = self.values[prototype];
-                    if matches!(next.kind, Kind::Nullish | Kind::Unknown) {
+                    if matches!(value.root, Some(Root::FunctionPrototype(class) | Root::Node(class)) if source_function(self.nodes[class].node) == Some(Function::Class))
+                        && matches!(key, Key::Private(_))
+                    {
+                        return PropertyLookup::Unknown;
+                    }
+                    let next = self.slot_prototype(value, prototype);
+                    if matches!(next.kind, Kind::Null | Kind::Undefined | Kind::Unknown) {
                         return PropertyLookup::Unknown;
                     }
                     value = next;
@@ -3560,7 +3905,9 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 let _ = kind;
                 CallableProof::Unknown
             }
-            Kind::Nullish
+            Kind::Null
+            | Kind::Undefined
+            | Kind::Unsigned(_)
             | Kind::Object
             | Kind::Proxy
             | Kind::Instance(_)
@@ -3594,6 +3941,16 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         if receiver.kind == Kind::Proxy {
             return self.proxy_property_get(receiver, Some(key), at, targets);
         }
+        if let PropertyLookup::Known(Descriptor::Accessor {
+            get: Some(getter), ..
+        }) = index.source_property_descriptor(receiver, key, at, class, masks)
+            && matches!(
+                self.callable_value(index.values[getter], 0),
+                CallableProof::Source { is_class: true, .. }
+            )
+        {
+            return (Value::UNKNOWN, true);
+        }
         index.ordinary_source_property_get(receiver, key, at, class, masks, targets)
     }
     fn proxy_property_get(
@@ -3612,12 +3969,11 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         let trap_key = Key::Name(Cow::Borrowed("get"));
         // Supported proxy construction already excludes another Proxy handler.
         // This is the same descriptor/readiness proof as any ordinary Get.
-        let (trap, abrupt) =
-            index.ordinary_source_property_get(handler, &trap_key, at, None, None, targets);
+        let (trap, abrupt) = self.source_property_get(handler, &trap_key, at, None, None, targets);
         if abrupt {
             return (Value::UNKNOWN, true);
         }
-        let missing = trap.kind == Kind::Nullish
+        let missing = trap.kind.is_nullish()
             || trap.kind == Kind::Unknown
                 && index.lookup_with_absence(handler, &trap_key, false, at).1;
         if missing {
@@ -3625,7 +3981,21 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 .map(|key| index.ordinary_source_property_get(target, key, at, None, None, targets))
                 .unwrap_or((Value::UNKNOWN, false));
         }
-        match self.callable_value(trap, 0) {
+        self.source_method_result(trap, at, targets)
+    }
+    /// Existing bounded normal-return proof shared by source implicit methods.
+    /// It records the actual source invocation but never unwraps bound/deferred
+    /// returns or certifies normal completion for an unsupported body.
+    fn source_method_result(
+        &self,
+        method: Value,
+        at: usize,
+        targets: &mut Vec<Node<'a>>,
+    ) -> (Value, bool) {
+        let Some(index) = self.index.as_ref() else {
+            return (Value::UNKNOWN, false);
+        };
+        match self.callable_value(method, 0) {
             CallableProof::Source {
                 declaration,
                 is_class: false,
@@ -3649,7 +4019,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 {
                     Some(GetterReturn::Undefined) => (
                         Value {
-                            kind: Kind::Nullish,
+                            kind: Kind::Undefined,
                             root: None,
                         },
                         false,
@@ -3668,6 +4038,65 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             }
             CallableProof::Intrinsic(_) | CallableProof::Unknown => (Value::UNKNOWN, false),
         }
+    }
+    fn source_property_has(
+        &self,
+        receiver: Value,
+        key: Option<&Key<'a>>,
+        at: usize,
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+        targets: &mut Vec<Node<'a>>,
+    ) -> (Option<bool>, bool) {
+        let Some(index) = self.index.as_ref() else {
+            return (None, false);
+        };
+        if receiver.kind == Kind::Proxy {
+            let Some((target, handler)) = index.proxy_operands(receiver) else {
+                return (None, false);
+            };
+            let trap_key = Key::Name(Cow::Borrowed("has"));
+            let (method, abrupt) =
+                self.source_property_get(handler, &trap_key, at, None, None, targets);
+            if abrupt {
+                return (None, true);
+            }
+            let missing = method.kind.is_nullish()
+                || method.kind == Kind::Unknown
+                    && index.lookup_with_absence(handler, &trap_key, false, at).1;
+            if missing {
+                // Constructor proof excludes another Proxy target. Ordinary
+                // HasProperty tests descriptors without invoking their getters.
+                return self.source_property_has(target, key, at, None, None, targets);
+            }
+            let (returned, abrupt) = self.source_method_result(method, at, targets);
+            return (index.literal_truthiness(returned), abrupt);
+        }
+        let Some(key) = key else {
+            return (None, false);
+        };
+        let present = match index.source_property_descriptor(receiver, key, at, class, masks) {
+            PropertyLookup::Known(_) => Some(true),
+            PropertyLookup::Fallback(value) => {
+                let (value, absent) = index.lookup_with_absence(value, key, false, at);
+                if absent {
+                    Some(false)
+                } else if value.kind != Kind::Unknown {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            // Class masks may deliberately withhold a descriptor; a generic
+            // prototype lookup must not override that uncertainty.
+            PropertyLookup::Unknown
+                if class.is_none() && index.lookup_with_absence(receiver, key, false, at).1 =>
+            {
+                Some(false)
+            }
+            PropertyLookup::Unknown => None,
+        };
+        (present, false)
     }
     /// Binary effects use the actual key (Has) or receiver (HasInstance) for
     /// the common class/mask authority. No second source selection is performed.
@@ -3715,17 +4144,10 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 if outcome == CoercionReturn::Abrupt {
                     return targets;
                 }
-                let Some((_, handler)) = index.proxy_operands(receiver) else {
-                    return targets;
-                };
-                self.source_property_get(
-                    handler,
-                    &Key::Name(Cow::Borrowed("has")),
-                    at,
-                    None,
-                    None,
-                    &mut targets,
-                )
+                let key = index.expression_key(key);
+                self.source_property_has(receiver, key.as_ref(), at, None, None, &mut targets);
+                // The common Has operation already records its actual method.
+                (Value::UNKNOWN, false)
             }
             ReferenceOperation::HasInstance => {
                 let masks = class.and_then(|(_, masks)| masks);
@@ -3886,7 +4308,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 }));
                 let (trap, abrupt) =
                     self.source_property_get(handler, &trap_key, at, None, None, &mut targets);
-                let missing = trap.kind == Kind::Nullish
+                let missing = trap.kind.is_nullish()
                     || trap.kind == Kind::Unknown
                         && index.lookup_with_absence(handler, &trap_key, false, at).1;
                 if !abrupt {
@@ -3954,30 +4376,10 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             if let PropertyLookup::Known(Descriptor::Accessor { get, set, .. }) =
                 index.property(index.value(object), &key, at, false)
             {
-                let parent = node.parent();
-                let left = parent.is_some_and(|parent| {
-                    parent
-                        .child_by_field_name("left")
-                        .is_some_and(|left| left.id() == node.id())
-                });
-                let plain_write =
-                    left && parent.is_some_and(|p| p.kind() == "assignment_expression");
-                let compound = left
-                    && parent.is_some_and(|p| p.kind() == "augmented_assignment_expression")
-                    || parent.is_some_and(|p| p.kind() == "update_expression");
-                let deleted = parent.is_some_and(|p| {
-                    p.kind() == "unary_expression"
-                        && p.child(0).is_some_and(|token| token.kind() == "delete")
-                });
+                let (read, write) = accessor_operations(node);
                 for (kind, target) in [
-                    (
-                        AccessorKind::Get,
-                        (!plain_write && !deleted).then_some(get).flatten(),
-                    ),
-                    (
-                        AccessorKind::Set,
-                        (plain_write || compound).then_some(set).flatten(),
-                    ),
+                    (AccessorKind::Get, read.then_some(get).flatten()),
+                    (AccessorKind::Set, write.then_some(set).flatten()),
                 ] {
                     if let Some(target) = target
                         && seen.insert((node.id(), target, kind))
@@ -4006,6 +4408,16 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
 }
 
 impl<'a, 'v> Index<'a, 'v> {
+    fn source_class_base(&self, class: usize) -> Option<usize> {
+        let source = self.slots.get(&Root::Node(class))?.prototype?;
+        match self.values[source] {
+            Value {
+                kind: Kind::Function(Function::Class),
+                root: Some(Root::Node(base)),
+            } => Some(base),
+            _ => None,
+        }
+    }
     fn class_descriptor(
         &self,
         class: usize,
@@ -4020,12 +4432,38 @@ impl<'a, 'v> Index<'a, 'v> {
                 .node
                 .child_by_field_name("object")
                 .is_some_and(|object| object.kind() == "super");
-            if !super_reference && let Some(fields) = self.slots.get(&Root::InstanceFields(class)) {
-                if let Some(&descriptor) = fields.known.get(key) {
-                    return PropertyLookup::Known(descriptor);
-                }
-                if fields.opaque {
-                    return PropertyLookup::Unknown;
+            if !super_reference {
+                let mut owner = class;
+                let mut visited = HashSet::new();
+                for _ in 0..32 {
+                    if !visited.insert(owner) {
+                        return PropertyLookup::Unknown;
+                    }
+                    if let Some(fields) = self.slots.get(&Root::InstanceFields(owner)) {
+                        if let Some(&descriptor) = fields.known.get(key) {
+                            // Base instance fields can shadow derived prototype
+                            // getters. Their initialized values additionally
+                            // need constructor-flow proof, outside this lookup.
+                            return if owner == class {
+                                PropertyLookup::Known(descriptor)
+                            } else {
+                                PropertyLookup::Unknown
+                            };
+                        }
+                        if fields.opaque {
+                            return PropertyLookup::Unknown;
+                        }
+                    }
+                    if matches!(key, Key::Private(_)) {
+                        break;
+                    }
+                    let Some(base) = self.source_class_base(owner) else {
+                        break;
+                    };
+                    owner = base;
+                    if visited.len() == 32 {
+                        return PropertyLookup::Unknown;
+                    }
                 }
             }
             Root::FunctionPrototype(class)
@@ -4043,6 +4481,22 @@ impl<'a, 'v> Index<'a, 'v> {
 }
 
 impl<'a, 'v> SourceFacts<'a, 'v> {
+    pub(crate) fn source_class_base(&self, class: Node<'a>) -> Option<Node<'a>> {
+        let index = self.index.as_ref()?;
+        Some(index.nodes[index.source_class_base(index.node_id(class)?)?].node)
+    }
+    pub(crate) fn public_property_name(&self, member: Node<'a>) -> Option<Cow<'a, str>> {
+        match self.index.as_ref()?.member_key(member)? {
+            Key::Name(name) => Some(name),
+            Key::Private(_) | Key::Symbol(_) | Key::UniqueSymbol(_) => None,
+        }
+    }
+    pub(crate) fn field_write_name(&self, member: Node<'a>) -> Option<Cow<'a, str>> {
+        match self.index.as_ref()?.member_key(member)? {
+            Key::Name(name) | Key::Private(name) => Some(name),
+            Key::Symbol(_) | Key::UniqueSymbol(_) => None,
+        }
+    }
     pub(crate) fn class_property(
         &self,
         class: Node<'_>,
@@ -4056,11 +4510,28 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         let (Some(class), Some(at)) = (index.node_id(class), index.node_id(site)) else {
             return CallableProof::Unknown;
         };
-        match index.class_descriptor(class, &Key::Name(Cow::Borrowed(property)), static_, at) {
+        let key = Key::Name(Cow::Borrowed(property));
+        match index.class_descriptor(class, &key, static_, at) {
             PropertyLookup::Known(descriptor) => {
                 self.callable_value(index.descriptor_value(descriptor), 0)
             }
-            _ => CallableProof::Unknown,
+            PropertyLookup::Fallback(mut value) => {
+                // A proved source class prototype is an ordinary object (the
+                // same fallback used by coercion Get). Private keys do not
+                // become public names merely because their spelling matches.
+                if matches!(value.root, Some(Root::FunctionPrototype(_))) {
+                    value.kind = Kind::Object;
+                } else if static_ && let Some(Root::Node(owner)) = value.root {
+                    value = index.values[owner];
+                }
+                let (value, absent) = index.lookup_with_absence(value, &key, false, at);
+                if absent {
+                    CallableProof::NonCallable
+                } else {
+                    self.callable_value(value, 0)
+                }
+            }
+            PropertyLookup::Unknown => CallableProof::Unknown,
         }
     }
     pub(crate) fn function_property(
@@ -4088,6 +4559,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         class: Node<'_>,
         reference: Node<'a>,
         static_: bool,
+        masks: Option<&HashMap<String, FieldMask>>,
     ) -> impl Iterator<Item = AccessorEffect<'a>> {
         let mut effects = [None, None];
         if let Some(index) = self.index.as_ref()
@@ -4096,36 +4568,34 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 index.node_id(reference),
                 index.member_key(reference),
             )
-            && let PropertyLookup::Known(Descriptor::Accessor { get, set, .. }) =
-                index.class_descriptor(class, &key, static_, at)
-        {
-            let parent = reference.parent();
-            let left = parent.is_some_and(|parent| {
-                parent
-                    .child_by_field_name("left")
-                    .is_some_and(|left| left.id() == reference.id())
-            });
-            let plain_write = left && parent.is_some_and(|p| p.kind() == "assignment_expression");
-            let compound = left
-                && parent.is_some_and(|p| p.kind() == "augmented_assignment_expression")
-                || parent.is_some_and(|p| p.kind() == "update_expression");
-            let deleted = parent.is_some_and(|p| {
-                p.kind() == "unary_expression"
-                    && p.child(0).is_some_and(|token| token.kind() == "delete")
-            });
-            if !plain_write
-                && !deleted
-                && let Some(getter) = get
+            && let PropertyLookup::Known(Descriptor::Accessor { get, set, .. }) = if static_
+                || reference
+                    .child_by_field_name("object")
+                    .is_some_and(|object| object.kind() == "super")
             {
+                index.class_descriptor(class, &key, static_, at)
+            } else {
+                let (_, write) = accessor_operations(reference);
+                // The current store has not defined an own data property
+                // before an inherited setter is selected. Keep class masks,
+                // without consuming that store's speculative own-data write.
+                let receiver = if write {
+                    Value::UNKNOWN
+                } else {
+                    index.child_value(reference, "object")
+                };
+                index.coercion_property(receiver, &key, at, Some(class), masks)
+            }
+        {
+            let (read, write) = accessor_operations(reference);
+            if read && let Some(getter) = get {
                 effects[0] = Some(AccessorEffect {
                     site: reference,
                     target: index.nodes[getter].node,
                     kind: AccessorKind::Get,
                 });
             }
-            if (plain_write || compound)
-                && let Some(setter) = set
-            {
+            if write && let Some(setter) = set {
                 effects[1] = Some(AccessorEffect {
                     site: reference,
                     target: index.nodes[setter].node,
@@ -4308,7 +4778,10 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         }
         let index = self.index.as_ref()?;
         let arguments = index.arguments.get(&index.node_id(call)?)?;
-        let argument = if api.qualified_name() == "Reflect.getOwnPropertyDescriptor" {
+        let argument = if matches!(
+            api.qualified_name(),
+            "Reflect.getOwnPropertyDescriptor" | "Reflect.defineProperty"
+        ) {
             // The key is the conversion receiver; the Proxy target's class
             // cannot describe the key's implicit methods. A spread before it
             // leaves its effective position unresolved.
@@ -4324,6 +4797,27 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             *arguments.first()?
         };
         Some(index.nodes[argument].node)
+    }
+    /// The attributes operand has its own descriptor/getter class context;
+    /// it is distinct from both the converted property key and Proxy handler.
+    pub(crate) fn property_descriptor_receiver(
+        &self,
+        api: StandardCallable,
+        call: Node<'a>,
+    ) -> Option<Node<'a>> {
+        if api.qualified_name() != "Reflect.defineProperty" {
+            return None;
+        }
+        let index = self.index.as_ref()?;
+        let args = index.arguments.get(&index.node_id(call)?)?;
+        if args
+            .iter()
+            .take(3)
+            .any(|&argument| index.nodes[argument].node.kind() == "spread_element")
+        {
+            return None;
+        }
+        Some(index.nodes[*args.get(2)?].node)
     }
     fn grouping_key_return(&self, api: StandardCallable, call: Node<'a>) -> Option<Node<'a>> {
         let callback = crate::ecmascript_standard_calls::callback_reference(api, call)?;
@@ -4400,7 +4894,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             }
             // Undefined selects the specified default. Other primitive values
             // have no source conversion hook; null shares that hook-free path.
-            if value.kind == Kind::Nullish {
+            if value.kind.is_nullish() {
                 continue;
             }
             let (conversions, outcome) = self.primitive_effects(value, at, true, None);
@@ -4415,7 +4909,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         targets.dedup_by_key(|node| node.id());
         targets
     }
-    /// Source trap endpoints of read-only Reflect operations on a proved
+    /// Source trap endpoints of Reflect internal operations on a proved
     /// noncallable Proxy. This does not model trap-result validation or native
     /// argument/result transfers.
     pub(crate) fn proxy_introspection_targets(
@@ -4423,12 +4917,16 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         api: StandardCallable,
         call: Node<'a>,
         class: Option<(Node<'a>, Option<&HashMap<String, FieldMask>>)>,
+        descriptor_class: Option<(Node<'a>, Option<&HashMap<String, FieldMask>>)>,
     ) -> Vec<Node<'a>> {
         let trap_name = match api.qualified_name() {
             "Reflect.getOwnPropertyDescriptor" => "getOwnPropertyDescriptor",
             "Reflect.getPrototypeOf" => "getPrototypeOf",
             "Reflect.isExtensible" => "isExtensible",
             "Reflect.ownKeys" => "ownKeys",
+            "Reflect.defineProperty" => "defineProperty",
+            "Reflect.setPrototypeOf" => "setPrototypeOf",
+            "Reflect.preventExtensions" => "preventExtensions",
             _ => return Vec::new(),
         };
         let Some(index) = self.index.as_ref() else {
@@ -4442,10 +4940,13 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             .iter()
             .position(|&argument| index.nodes[argument].node.kind() == "spread_element")
             .unwrap_or(args.len());
-        if definite < args.len()
-            && api.qualified_name() == "Reflect.getOwnPropertyDescriptor"
-            && definite < 2
-        {
+        let required = match api.qualified_name() {
+            "Reflect.defineProperty"
+            | "Reflect.getOwnPropertyDescriptor"
+            | "Reflect.setPrototypeOf" => 2,
+            _ => 1,
+        };
+        if definite < args.len() && definite < required {
             // A spread at the key position does not prove either an effective
             // key or its absence. Do not invent its conversion or later hooks.
             return Vec::new();
@@ -4453,14 +4954,29 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         // Trailing argument expansion cannot change already established
         // target/key positions. The unresolved suffix is not an expanded vector
         // or a normal-completion proof, and supplies no guessed operands.
+        let unknown_attributes = api.qualified_name() == "Reflect.defineProperty"
+            && definite < args.len()
+            && definite < 3;
         let args = &args[..definite];
-        let Some((_, handler)) = index.proxy_operands(index.argument(args, 0)) else {
+        let mutating = matches!(
+            api.qualified_name(),
+            "Reflect.defineProperty" | "Reflect.setPrototypeOf" | "Reflect.preventExtensions"
+        );
+        // The current selected operation's own conservative mutation cannot
+        // invalidate its prerequisite Proxy identity. Other/merged mutations
+        // remain active; no table entry is removed or rewritten.
+        let Some((_, handler)) =
+            index.proxy_operands_except(index.argument(args, 0), mutating.then_some(at))
+        else {
             // The target must pass the Object prerequisite before key
             // conversion. Unknown/callable/revocable proxies remain unresolved.
             return Vec::new();
         };
         let mut targets = Vec::new();
-        if api.qualified_name() == "Reflect.getOwnPropertyDescriptor" {
+        if matches!(
+            api.qualified_name(),
+            "Reflect.getOwnPropertyDescriptor" | "Reflect.defineProperty"
+        ) {
             let (conversions, outcome) =
                 self.primitive_effects(index.argument(args, 1), at, true, class);
             targets.extend(conversions);
@@ -4469,6 +4985,32 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             if outcome == CoercionReturn::Abrupt {
                 return targets;
             }
+        }
+        // A known key still converts before ToPropertyDescriptor, even when
+        // a spread leaves attributes unresolved. It is not a missing argument.
+        if unknown_attributes {
+            return targets;
+        }
+        if api.qualified_name() == "Reflect.setPrototypeOf" {
+            let prototype = index.argument(args, 1);
+            if prototype.kind != Kind::Null
+                && matches!(
+                    index.coercion_value_return(prototype),
+                    CoercionReturn::Primitive | CoercionReturn::Symbol
+                )
+            {
+                return targets;
+            }
+        }
+        if api.qualified_name() == "Reflect.defineProperty"
+            && self.property_descriptor_abrupt(
+                index.argument(args, 2),
+                at,
+                descriptor_class,
+                &mut targets,
+            )
+        {
+            return targets;
         }
         let (trap, abrupt) = self.source_property_get(
             handler,
@@ -4495,6 +5037,74 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
         targets.dedup_by_key(|node| node.id());
         targets
+    }
+    fn property_descriptor_abrupt(
+        &self,
+        attributes: Value,
+        at: usize,
+        class: Option<(Node<'a>, Option<&HashMap<String, FieldMask>>)>,
+        targets: &mut Vec<Node<'a>>,
+    ) -> bool {
+        let Some(index) = self.index.as_ref() else {
+            return false;
+        };
+        if matches!(
+            index.coercion_value_return(attributes),
+            CoercionReturn::Primitive | CoercionReturn::Symbol
+        ) {
+            return true;
+        }
+        let masks = class.and_then(|(_, masks)| masks);
+        let class = class.and_then(|(class, _)| index.node_id(class));
+        let mut data = false;
+        let mut accessor = false;
+        for name in [
+            "enumerable",
+            "configurable",
+            "value",
+            "writable",
+            "get",
+            "set",
+        ] {
+            let key = Key::Name(Cow::Borrowed(name));
+            let (present, abrupt) =
+                self.source_property_has(attributes, Some(&key), at, class, masks, targets);
+            if abrupt {
+                return true;
+            }
+            if present == Some(false) {
+                continue;
+            }
+            let (value, abrupt) =
+                self.source_property_get(attributes, &key, at, class, masks, targets);
+            if abrupt {
+                if present == Some(true) {
+                    return true;
+                }
+                continue;
+            }
+            match name {
+                "value" | "writable" => data |= present == Some(true),
+                "get" | "set" => {
+                    accessor |= present == Some(true);
+                    if value.kind != Kind::Undefined
+                        && matches!(self.callable_value(value, 0), CallableProof::NonCallable)
+                    {
+                        if present == Some(true) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    // A class function or intrinsic is callable for descriptor
+                    // validation; this operation does not invoke that value.
+                }
+                _ => {}
+            }
+            // Enumerable/configurable/writable use ToBoolean, which invokes
+            // no conversion methods, even for object-valued fields.
+        }
+        // Mixed descriptors throw only after all applicable field reads.
+        data && accessor
     }
     pub(crate) fn coercion_targets(
         &self,
@@ -4621,7 +5231,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             // primitive. An unknown opposite value may be such a primitive;
             // known object identity and nullish comparisons invoke no hooks.
             if other.is_none_or(|other| {
-                other.kind == Kind::Nullish
+                other.kind.is_nullish()
                     || index.coercion_value_return(other) == CoercionReturn::Object
             }) {
                 return Vec::new();
@@ -4652,7 +5262,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             .unwrap_or(args.len());
         let args = &args[..definite];
         let template = index.argument(args, 0);
-        if template.kind == Kind::Nullish {
+        if template.kind.is_nullish() {
             return Vec::new();
         }
         let mut targets = Vec::new();
@@ -4664,7 +5274,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             None,
             &mut targets,
         );
-        if abrupt || raw.kind == Kind::Nullish {
+        if abrupt || raw.kind.is_nullish() {
             return targets;
         }
         let (length, abrupt) = self.source_property_get(
@@ -4706,7 +5316,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 }
             }
             current = index.get_prototype(current);
-            if matches!(current.kind, Kind::Unknown | Kind::Nullish) {
+            if matches!(current.kind, Kind::Unknown | Kind::Null | Kind::Undefined) {
                 break;
             }
         }
@@ -4789,7 +5399,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         if index.known_getter_abrupt(receiver, &Key::Symbol("toPrimitive"), at, class, masks) {
             return (targets, CoercionReturn::Abrupt);
         }
-        if !absent && exotic.kind != Kind::Nullish {
+        if !absent && !exotic.kind.is_nullish() {
             match self.callable_value(exotic, 0) {
                 CallableProof::Source {
                     declaration,
@@ -4839,7 +5449,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         } else {
             ["valueOf", "toString"]
         };
-        let exotic_absent = absent || exotic.kind == Kind::Nullish;
+        let exotic_absent = absent || exotic.kind.is_nullish();
         // OrdinaryToPrimitive throws if every applicable method is known to
         // fail. An earlier unknown method may already have returned a valid
         // primitive; a later failure cannot exclude that normal alternative.
@@ -5048,10 +5658,27 @@ impl<'a, 'v> Index<'a, 'v> {
     }
     // Project only a constant return and its simple aliases. This is a per-site
     // initialization check, not a mutation of the shared function-return proof.
-    fn constant_return_ready(&self, mut value: usize, callback: usize, at: usize) -> bool {
+    fn constant_return_ready(&self, value: usize, callback: usize, at: usize) -> bool {
+        self.constant_ready(value, Some(callback), at)
+    }
+    fn constant_value_ready(&self, value: usize, at: usize) -> bool {
+        self.constant_ready(value, None, at)
+    }
+    fn constant_ready(&self, mut value: usize, callback: Option<usize>, at: usize) -> bool {
         for _ in 0..32 {
             let record = &self.nodes[value];
+            let unwrapped = crate::ecmascript_receivers::unparen(record.node);
+            if unwrapped.id() != record.node.id() {
+                let Some(inner) = self.node_id(unwrapped) else {
+                    return false;
+                };
+                value = inner;
+                continue;
+            }
             if matches!(record.node.kind(), "identifier" | "undefined") {
+                if self.values[value] == Value::node(Kind::Undefined, value) {
+                    return true;
+                }
                 let Some(binding) = self
                     .visibility
                     .binding_at(text(record.node, self.source), record.node.start_byte())
@@ -5091,6 +5718,9 @@ impl<'a, 'v> Index<'a, 'v> {
                 value = initializer;
                 continue;
             }
+            if record.node.kind() == "template_string" && self.string_key(record.node).is_some() {
+                return self.return_initializer_ready(value, callback, at);
+            }
             return matches!(
                 record.node.kind(),
                 "number"
@@ -5106,10 +5736,10 @@ impl<'a, 'v> Index<'a, 'v> {
         }
         false
     }
-    fn return_initializer_ready(&self, value: usize, callback: usize, at: usize) -> bool {
+    fn return_initializer_ready(&self, value: usize, callback: Option<usize>, at: usize) -> bool {
         let value = &self.nodes[value];
         let site = &self.nodes[at];
-        if value.execution_owner == Some(callback) {
+        if callback.is_some_and(|callback| value.execution_owner == Some(callback)) {
             return true;
         }
         if value.execution_owner == site.execution_owner {
@@ -5145,10 +5775,13 @@ impl<'a, 'v> Index<'a, 'v> {
         }
     }
     fn coercion_value_return(&self, value: Value) -> CoercionReturn {
+        if matches!(value.kind, Kind::Unsigned(_)) {
+            return CoercionReturn::Primitive;
+        }
         if matches!(value.kind, Kind::Symbol(_) | Kind::UniqueSymbol(_)) {
             return CoercionReturn::Symbol;
         }
-        if value.kind == Kind::Nullish {
+        if value.kind.is_nullish() {
             return CoercionReturn::Primitive;
         }
         if let Some(Root::Node(id)) = value.root {
@@ -5163,6 +5796,7 @@ impl<'a, 'v> Index<'a, 'v> {
         if matches!(
             value.kind,
             Kind::Object
+                | Kind::Proxy
                 | Kind::Namespace(_)
                 | Kind::Function(_)
                 | Kind::Builtin(_)
@@ -5185,7 +5819,9 @@ impl<'a, 'v> Index<'a, 'v> {
 impl Descriptor {
     fn enumerable(self) -> Option<bool> {
         match self {
-            Self::Data(_, enumerable) | Self::Accessor { enumerable, .. } => enumerable,
+            Self::Data(_, enumerable)
+            | Self::Unsigned(_, enumerable)
+            | Self::Accessor { enumerable, .. } => enumerable,
             Self::Unknown => None,
         }
     }
@@ -5194,14 +5830,8 @@ impl<'a, 'v> Index<'a, 'v> {
     fn accessor_definition(&self, value: usize) -> Option<Option<usize>> {
         let value = self.values[value];
         match value.kind {
-            Kind::Nullish => {
-                if let Some(Root::Node(root)) = value.root
-                    && self.nodes[root].node.kind() == "null"
-                {
-                    return None;
-                }
-                Some(None)
-            }
+            Kind::Undefined => Some(None),
+            Kind::Null => None,
             Kind::Function(_) => match value.root {
                 Some(Root::Node(root)) => Some(Some(root)),
                 _ => None,
@@ -5327,7 +5957,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         }
         let assign = name == "Object.assign";
         let target = assign.then(|| index.argument(arguments, 0));
-        if target.is_some_and(|target| target.kind == Kind::Nullish) {
+        if target.is_some_and(|target| target.kind.is_nullish()) {
             return Vec::new();
         }
         let sources = if assign {
@@ -5428,7 +6058,7 @@ impl<'a, 'v> Index<'a, 'v> {
             match self.property_except(value, key, at, false, except) {
                 PropertyLookup::Fallback(next) => {
                     value = self.get_prototype(next);
-                    if matches!(value.kind, Kind::Unknown | Kind::Nullish) {
+                    if matches!(value.kind, Kind::Unknown | Kind::Null | Kind::Undefined) {
                         return PropertyLookup::Unknown;
                     }
                 }
@@ -5483,7 +6113,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 .and_then(|callee| callee.child_by_field_name("object"))
                 .map(|receiver| index.value(receiver))
                 .unwrap_or(Value {
-                    kind: Kind::Nullish,
+                    kind: Kind::Undefined,
                     root: None,
                 });
             if match self.callable_value(receiver, 0) {
@@ -5635,7 +6265,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         let PropertyLookup::Known(descriptor) = index.ordinary_descriptor(value, key, at, None)
         else {
             let (value, absent) = index.lookup_with_absence(value, key, false, at);
-            return (value, absent || value.kind == Kind::Nullish);
+            return (value, absent || value.kind.is_nullish());
         };
         if let Descriptor::Accessor {
             get: Some(getter), ..
@@ -5644,7 +6274,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             self.source_accessor_target(getter, targets);
         }
         let value = index.descriptor_value(descriptor);
-        (value, value.kind == Kind::Nullish)
+        (value, value.kind.is_nullish())
     }
 }
 
@@ -5703,7 +6333,10 @@ impl<'a> Index<'a, '_> {
         )
     }
     fn raw_length(&self, value: Value) -> Option<u64> {
-        if value.kind == Kind::Nullish {
+        if let Kind::Unsigned(length) = value.kind {
+            return Some(length);
+        }
+        if value.kind.is_nullish() {
             return Some(0);
         }
         let Root::Node(id) = value.root? else {
@@ -5746,7 +6379,7 @@ impl Index<'_, '_> {
     // ToBoolean does not invoke conversion hooks. Unsupported scalar operations
     // remain unknown instead of adding a source expression evaluator.
     fn literal_truthiness(&self, value: Value) -> Option<bool> {
-        if value.kind == Kind::Nullish {
+        if value.kind.is_nullish() {
             return Some(false);
         }
         if matches!(value.kind, Kind::Symbol(_) | Kind::UniqueSymbol(_))
@@ -5773,7 +6406,7 @@ impl Index<'_, '_> {
         let key = Key::Name(Cow::Borrowed("done"));
         let returned_ready = |value: usize, callback: usize| {
             self.constant_return_ready(value, callback, at)
-                || self.values[value].kind == Kind::Nullish
+                || self.values[value].kind.is_nullish()
                     && matches!(self.nodes[value].node.kind(), "identifier" | "undefined")
                     && self
                         .visibility

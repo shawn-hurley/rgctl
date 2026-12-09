@@ -1355,3 +1355,26 @@ export class UsersController {
         );
     }
 }
+
+/// Owned source proof for a native getter read; coordinates are source bytes,
+/// never expression IDs or canonical graph identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetterReadSpan {
+    pub read: (u32, u32),
+    pub getter: (u32, u32),
+    pub receiver: (u32, u32),
+}
+/// Transient source projection shared by all CFGs of one immutable parsed file.
+#[derive(Default)]
+pub struct NativeSourceProjection {
+    pub standard_values: Vec<crate::ecmascript_builtin_calls::StandardCallableSpan>,
+    pub getters: Vec<GetterReadSpan>,
+}
+/// Reuse the common lexical, descriptor and receiver proof authorities.
+pub fn native_source_projection(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    semantics: &'static rgctl_plugin_api::LanguageSemantics,
+) -> NativeSourceProjection {
+    crate::ecmascript_builtin_calls::native_source_projection(root, source, semantics)
+}

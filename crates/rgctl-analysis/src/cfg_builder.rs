@@ -351,6 +351,16 @@ pub(crate) fn validate_unique_function_name(
     unique_function_node(language, &tree, bytes, function_name).map(|_| ())
 }
 
+/// Owned, symbol-free facts for one immutable ECMAScript source revision.
+#[derive(Default)]
+pub(crate) struct OwnedEcmaProjection {
+    pub(crate) standard_values:
+        HashMap<crate::operands::OperandSpan, rgctl_plugin_api::StandardCallable>,
+    pub(crate) getters: HashMap<
+        crate::operands::OperandSpan,
+        Vec<rgctl_plugin_helpers::ecmascript::GetterReadSpan>,
+    >,
+}
 /// Parsed source file with function name / span → byte index (one tree-sitter parse per file).
 pub struct ParsedSourceFile {
     tree: Tree,
@@ -361,9 +371,7 @@ pub struct ParsedSourceFile {
     /// The exact native adapter selected by the caller's existing registry.
     semantics: Option<&'static rgctl_plugin_api::LanguageSemantics>,
     /// Owned projection shared by all procedures of this immutable parsed revision.
-    standard_values: std::sync::OnceLock<
-        HashMap<crate::operands::OperandSpan, rgctl_plugin_api::StandardCallable>,
-    >,
+    ecma_projection: std::sync::OnceLock<OwnedEcmaProjection>,
 }
 
 impl ParsedSourceFile {
@@ -375,7 +383,7 @@ impl ParsedSourceFile {
             locations: index.by_name_first,
             locations_by_name: index.by_name,
             semantics: None,
-            standard_values: std::sync::OnceLock::new(),
+            ecma_projection: std::sync::OnceLock::new(),
         })
     }
 
@@ -399,7 +407,7 @@ impl ParsedSourceFile {
             .semantics
             .is_some_and(|current| std::ptr::eq(current, semantics))
         {
-            self.standard_values = std::sync::OnceLock::new();
+            self.ecma_projection = std::sync::OnceLock::new();
         }
         self.semantics = Some(semantics);
         self
@@ -410,37 +418,55 @@ impl ParsedSourceFile {
         self.semantics
     }
 
+    pub(crate) fn ecmascript_projection(
+        &self,
+        language: &str,
+        source: &[u8],
+    ) -> Option<&OwnedEcmaProjection> {
+        let canonical =
+            crate::language_profile::canonical_language_id(language).unwrap_or(language);
+        let semantics = self.semantics.filter(|semantics| {
+            semantics.id == canonical && matches!(canonical, "javascript" | "typescript")
+        })?;
+        Some(self.ecma_projection.get_or_init(|| {
+            let projected = rgctl_plugin_helpers::ecmascript::native_source_projection(
+                self.tree.root_node(),
+                source,
+                semantics,
+            );
+            let mut owned = OwnedEcmaProjection::default();
+            for value in projected.standard_values {
+                owned.standard_values.insert(
+                    crate::operands::OperandSpan {
+                        start: value.start,
+                        end: value.end,
+                    },
+                    value.callable,
+                );
+            }
+            for getter in projected.getters {
+                owned
+                    .getters
+                    .entry(crate::operands::OperandSpan {
+                        start: getter.read.0,
+                        end: getter.read.1,
+                    })
+                    .or_default()
+                    .push(getter);
+            }
+            owned
+        }))
+    }
     fn native_values(
         &self,
         language: &str,
         source: &[u8],
         mut cfg: ControlFlowGraph,
     ) -> ControlFlowGraph {
-        let canonical =
-            crate::language_profile::canonical_language_id(language).unwrap_or(language);
-        let Some(semantics) = self.semantics.filter(|semantics| {
-            semantics.id == canonical && matches!(canonical, "javascript" | "typescript")
-        }) else {
+        let Some(projected) = self.ecmascript_projection(language, source) else {
             return cfg;
         };
-        let values = self.standard_values.get_or_init(|| {
-            rgctl_plugin_helpers::ecmascript_builtin_calls::standard_callable_value_spans(
-                self.tree.root_node(),
-                source,
-                semantics,
-            )
-            .into_iter()
-            .map(|value| {
-                (
-                    crate::operands::OperandSpan {
-                        start: value.start,
-                        end: value.end,
-                    },
-                    value.callable,
-                )
-            })
-            .collect()
-        });
+        let values = &projected.standard_values;
         cfg.operands.standard_callable_values.clear();
         for (index, expression) in cfg.operands.expressions.iter().enumerate() {
             if let Some(callable) = expression.span.and_then(|span| values.get(&span)).copied()
@@ -454,6 +480,73 @@ impl ParsedSourceFile {
                 );
             }
         }
+        let original = cfg.operands.expressions.len();
+        for index in 0..original {
+            let expression = &cfg.operands.expressions[index];
+            if !matches!(
+                expression.kind,
+                crate::operands::ExpressionKind::Member(_)
+                    | crate::operands::ExpressionKind::Element
+            ) {
+                continue;
+            }
+            let Some(at) = expression.span else {
+                continue;
+            };
+            let Some(getters) = projected.getters.get(&at) else {
+                continue;
+            };
+            let Some(&receiver) = expression
+                .inputs
+                .slice(&cfg.operands.inputs)
+                .and_then(|inputs| inputs.first())
+            else {
+                continue;
+            };
+            let Some(receiver_span) = cfg
+                .operands
+                .expressions
+                .get(receiver.0 as usize)
+                .and_then(|receiver| receiver.span)
+            else {
+                continue;
+            };
+            if !getters
+                .iter()
+                .any(|getter| getter.receiver == (receiver_span.start, receiver_span.end))
+            {
+                continue;
+            }
+            let (Ok(callee), Ok(call), Ok(result)) = (
+                u32::try_from(cfg.operands.expressions.len()),
+                u32::try_from(cfg.operands.calls.len()),
+                u32::try_from(index),
+            ) else {
+                continue;
+            };
+            let callee = crate::operands::ExpressionId(callee);
+            let call_id = crate::operands::CallSiteId(call);
+            cfg.operands
+                .expressions
+                .push(crate::operands::ExpressionFact {
+                    span: None,
+                    kind: crate::operands::ExpressionKind::Unknown,
+                    inputs: crate::operands::OperandRange::default(),
+                });
+            cfg.operands.calls.push(crate::operands::CallSiteFact {
+                span: at,
+                callee,
+                receiver: Some(receiver),
+                arguments: crate::operands::OperandRange::default(),
+                result: crate::operands::ExpressionId(result),
+                kind: crate::operands::InvocationKind::Call,
+            });
+            // The source read remains the actual result. Its receiver/selector
+            // inputs and scoped CFG anchors remain unchanged for dependence.
+            cfg.operands.expressions[index].kind =
+                crate::operands::ExpressionKind::CallResult(call_id);
+        }
+
         cfg
     }
 
