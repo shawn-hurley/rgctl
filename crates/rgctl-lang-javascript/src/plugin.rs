@@ -751,11 +751,15 @@ impl JavaScriptPlugin {
         let mut lexical =
             rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut constructor_sites = Vec::new();
+        let mut class_members = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
             lexical.observe(node, source);
             if depth > MAX_TREE_DEPTH {
                 continue;
+            }
+            if let Some(member) = rgctl_plugin_helpers::ecmascript::class_member_spans(node) {
+                class_members.push(member);
             }
             if node.kind() == "new_expression" {
                 if let Some(from_fn) = containing_function(node, &function_symbols) {
@@ -783,6 +787,13 @@ impl JavaScriptPlugin {
             }
             push_tree_children(&mut stack, node, depth);
         }
+        rgctl_plugin_helpers::ecmascript::append_class_member_relations(
+            &class_members,
+            symbols,
+            relations,
+            file_path,
+            "javascript",
+        );
         let values = lexical.value_visibility();
         let selections = rgctl_plugin_helpers::ecmascript_calls::CallSelections::new(
             root,

@@ -1356,6 +1356,124 @@ export class UsersController {
     }
 }
 
+type ClassMemberSpans = ((u32, u32), (u32, u32));
+
+/// Actual declaration ownership, independent of selector spelling and callable
+/// capability. A function value in a field is not a class-body method.
+pub fn class_member_spans(node: Node<'_>) -> Option<ClassMemberSpans> {
+    if node.kind() != "method_definition" {
+        return None;
+    }
+    let class = node
+        .parent()
+        .filter(|body| body.kind() == "class_body")?
+        .parent()?;
+    if !matches!(
+        class.kind(),
+        "class" | "class_declaration" | "abstract_class_declaration"
+    ) {
+        return None;
+    }
+    Some((
+        (
+            u32::try_from(class.start_byte()).ok()?,
+            u32::try_from(class.end_byte()).ok()?,
+        ),
+        (
+            u32::try_from(node.start_byte()).ok()?,
+            u32::try_from(node.end_byte()).ok()?,
+        ),
+    ))
+}
+
+fn class_member_identity(symbol: &Symbol) -> (bool, &str, &str, &str) {
+    (
+        symbol.symbol_type == SymbolType::Class,
+        &symbol.location.file,
+        symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
+        symbol.identity_discriminator_str().unwrap_or(""),
+    )
+}
+
+/// Emit actual class-body ownership after namespace and callable identities
+/// are finalized. Exact spans survive export folding without retaining stale
+/// symbol indices, and the single borrowed index avoids a symbol scan per member.
+pub fn append_class_member_relations(
+    members: &[ClassMemberSpans],
+    symbols: &[Symbol],
+    relations: &mut Vec<Relation>,
+    file_path: &Path,
+    language: &'static str,
+) {
+    if members.is_empty() {
+        return;
+    }
+    let mut owners = std::collections::HashMap::new();
+    let mut callables = std::collections::HashMap::new();
+    let mut identities = std::collections::HashMap::new();
+    let file_path = file_path.to_string_lossy();
+    for symbol in symbols {
+        // Split extraction may supply symbols from other files. Byte spans
+        // establish ownership only within the actual parsed source file.
+        if symbol.location.file != file_path {
+            continue;
+        }
+        let index = match symbol.symbol_type {
+            SymbolType::Class => &mut owners,
+            SymbolType::Function | SymbolType::Method => &mut callables,
+            _ => continue,
+        };
+        let Some(span) = symbol.start_byte.zip(symbol.end_byte) else {
+            continue;
+        };
+        identities
+            .entry(class_member_identity(symbol))
+            .and_modify(|previous| {
+                if *previous != Some(span) {
+                    *previous = None;
+                }
+            })
+            .or_insert(Some(span));
+        index
+            .entry(span)
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(symbol));
+    }
+    for (owner, member) in members {
+        let (Some(Some(owner)), Some(Some(member))) = (owners.get(owner), callables.get(member))
+        else {
+            continue;
+        };
+        // Distinct source definitions can still share an old canonical
+        // callable identity (for example TS constructors in shadowed classes).
+        // Ownership cannot rename those bodies or attach one to both classes.
+        if owner.location.file != member.location.file
+            || identities.get(&class_member_identity(owner))
+                != Some(&owner.start_byte.zip(owner.end_byte))
+            || identities.get(&class_member_identity(member))
+                != Some(&member.start_byte.zip(member.end_byte))
+        {
+            continue;
+        }
+        relations.push(Relation {
+            from: owner.qualified_name.as_ref().unwrap_or(&owner.name).clone(),
+            to: member.name.clone(),
+            relation_type: RelationType::Defines,
+            location: member.location.clone(),
+            language: Some(Cow::Borrowed(language)),
+            from_identity_discriminator: Some(
+                owner.identity_discriminator_str().unwrap_or("").into(),
+            ),
+            to_identity_discriminator: Some(
+                member.identity_discriminator_str().unwrap_or("").into(),
+            ),
+            to_qualified_hint: member.qualified_name.clone(),
+            to_qualified_hint_origin: member.qualified_name_origin,
+            ..Default::default()
+        });
+    }
+}
+
 /// Owned source proof for a native getter read; coordinates are source bytes,
 /// never expression IDs or canonical graph identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

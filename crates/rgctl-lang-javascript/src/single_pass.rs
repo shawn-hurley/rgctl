@@ -206,6 +206,7 @@ pub fn extract_all_single_pass_in_repo(
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut constructor_sites = Vec::new();
+    let mut class_members = Vec::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
 
@@ -241,6 +242,17 @@ pub fn extract_all_single_pass_in_repo(
                 if is_ecmascript_function_node(node) {
                     let mut sym = plugin.extract_function(node, source, &file_path_str)?;
                     sym.visibility = exported_visibility(node);
+                    // The actual class-body parent, not a method name or
+                    // constructibility, establishes declaration ownership.
+                    if let Some(member) = rgctl_plugin_helpers::ecmascript::class_member_spans(node)
+                        && ctx.scopes.current_type().is_some_and(|owner| {
+                            owner.kind == ScopeKind::Class
+                                && (owner.start_byte, owner.end_byte)
+                                    == (member.0.0 as usize, member.0.1 as usize)
+                        })
+                    {
+                        class_members.push(member);
+                    }
                     let params = sym.parameters.len() as u32;
                     let loc =
                         ((node.end_position().row - node.start_position().row) + 1).max(1) as u32;
@@ -476,6 +488,13 @@ pub fn extract_all_single_pass_in_repo(
         rgctl_plugin_helpers::callable_identity::Policy::Javascript,
         &mut result.symbols,
         &mut result.relations,
+    );
+    rgctl_plugin_helpers::ecmascript::append_class_member_relations(
+        &class_members,
+        &result.symbols,
+        &mut result.relations,
+        file_path,
+        "javascript",
     );
     let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
