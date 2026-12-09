@@ -64,6 +64,7 @@ const GLOBAL_CTORS: &[&str] = &[
     "WeakRef",
     "WeakSet",
 ];
+const GLOBAL_NUMBERS: &[&str] = &["NaN", "Infinity"];
 const GLOBAL_FUNCTIONS: &[&str] = &[
     "eval",
     "isFinite",
@@ -362,12 +363,35 @@ impl Value {
             root: Some(Root::Prototype(proto)),
         }
     }
+    fn global(name: &'static str) -> Self {
+        if let Some(api) = StandardCallable::from_qualified_name(name) {
+            Self::builtin(api)
+        } else {
+            Self {
+                kind: if GLOBAL_NUMBERS.contains(&name) {
+                    Kind::Instance(Proto::Number)
+                } else {
+                    Kind::Namespace(name)
+                },
+                root: Some(Root::Global(name)),
+            }
+        }
+    }
     fn builtin(api: StandardCallable) -> Self {
         Self {
             kind: Kind::Builtin(api),
             root: Some(Root::Global(function_identity(api.qualified_name()))),
         }
     }
+}
+fn numeric_global(value: Value) -> Option<&'static str> {
+    if value.kind != Kind::Instance(Proto::Number) {
+        return None;
+    }
+    let Root::Global(name) = value.root? else {
+        return None;
+    };
+    GLOBAL_NUMBERS.contains(&name).then_some(name)
 }
 fn function_identity(name: &'static str) -> &'static str {
     match name {
@@ -547,6 +571,7 @@ impl<'a> Changes<'a> {
                 if let Some(global) = GLOBAL_CTORS
                     .iter()
                     .chain(GLOBAL_FUNCTIONS)
+                    .chain(GLOBAL_NUMBERS)
                     .copied()
                     .chain(["Math", "JSON", "Reflect", "Atomics", "globalThis"])
                     .find(|g| *g == name.as_ref())
@@ -554,14 +579,14 @@ impl<'a> Changes<'a> {
                     self.globals.insert(global);
                 }
             } else if key.is_none() {
-                self.globals
-                    .extend(GLOBAL_CTORS.iter().chain(GLOBAL_FUNCTIONS).copied().chain([
-                        "Math",
-                        "JSON",
-                        "Reflect",
-                        "Atomics",
-                        "globalThis",
-                    ]));
+                self.globals.extend(
+                    GLOBAL_CTORS
+                        .iter()
+                        .chain(GLOBAL_FUNCTIONS)
+                        .chain(GLOBAL_NUMBERS)
+                        .copied()
+                        .chain(["Math", "JSON", "Reflect", "Atomics", "globalThis"]),
+                );
             }
         }
         if let Some(root) = root {
@@ -1261,6 +1286,7 @@ impl<'a, 'v> Index<'a, 'v> {
         let Some(global) = GLOBAL_CTORS
             .iter()
             .chain(GLOBAL_FUNCTIONS)
+            .chain(GLOBAL_NUMBERS)
             .copied()
             .find(|g| *g == name)
             .or_else(|| {
@@ -1285,14 +1311,7 @@ impl<'a, 'v> Index<'a, 'v> {
         if !ignore_changes && self.changes.globals.contains(global) {
             return Value::UNKNOWN;
         }
-        if let Some(api) = StandardCallable::from_qualified_name(global) {
-            Value::builtin(api)
-        } else {
-            Value {
-                kind: Kind::Namespace(global),
-                root: Some(Root::Global(global)),
-            }
-        }
+        Value::global(global)
     }
     fn lookup(&self, value: Value, key: &Key<'a>, ignore_changes: bool, at: usize) -> Value {
         self.lookup_with_absence(value, key, ignore_changes, at).0
@@ -1422,6 +1441,7 @@ impl<'a, 'v> Index<'a, 'v> {
                         && let Some(global) = GLOBAL_CTORS
                             .iter()
                             .chain(GLOBAL_FUNCTIONS)
+                            .chain(GLOBAL_NUMBERS)
                             .copied()
                             .chain(["Math", "JSON", "Reflect", "Atomics", "globalThis"])
                             .find(|g| *g == name.as_ref())
@@ -1429,12 +1449,7 @@ impl<'a, 'v> Index<'a, 'v> {
                         if !ignore_changes && self.changes.globals.contains(global) {
                             return Value::UNKNOWN;
                         }
-                        return StandardCallable::from_qualified_name(global)
-                            .map(Value::builtin)
-                            .unwrap_or(Value {
-                                kind: Kind::Namespace(global),
-                                root: Some(Root::Global(global)),
-                            });
+                        return Value::global(global);
                     }
                     return Catalog::get()
                         .lookup(owner, key)
@@ -2592,6 +2607,7 @@ impl<'a, 'v> Index<'a, 'v> {
                         GLOBAL_CTORS
                             .iter()
                             .chain(GLOBAL_FUNCTIONS)
+                            .chain(GLOBAL_NUMBERS)
                             .copied()
                             .chain(["Math", "Reflect", "JSON", "Atomics", "globalThis"])
                             .find(|name| *name == actual.as_ref())
@@ -4753,7 +4769,9 @@ impl<'a, 'v> Index<'a, 'v> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoercionReturn {
-    Primitive,
+    /// Preserve a ready actual primitive for consumers that branch on its
+    /// value. None retains the existing coarse primitive proof.
+    Primitive(Option<Value>),
     Symbol,
     Object,
     Unknown,
@@ -4775,6 +4793,12 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
     ) -> Option<Node<'a>> {
         if api.qualified_name() == "Object.groupBy" {
             return self.grouping_key_return(api, call);
+        }
+        if api.qualified_name() == "Date.prototype.toJSON" {
+            return call
+                .child_by_field_name("function")
+                .map(crate::ecmascript_receivers::unparen)
+                .and_then(|callee| callee.child_by_field_name("object"));
         }
         let index = self.index.as_ref()?;
         let arguments = index.arguments.get(&index.node_id(call)?)?;
@@ -4996,7 +5020,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             if prototype.kind != Kind::Null
                 && matches!(
                     index.coercion_value_return(prototype),
-                    CoercionReturn::Primitive | CoercionReturn::Symbol
+                    CoercionReturn::Primitive(_) | CoercionReturn::Symbol
                 )
             {
                 return targets;
@@ -5050,7 +5074,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         };
         if matches!(
             index.coercion_value_return(attributes),
-            CoercionReturn::Primitive | CoercionReturn::Symbol
+            CoercionReturn::Primitive(_) | CoercionReturn::Symbol
         ) {
             return true;
         }
@@ -5120,6 +5144,9 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         };
         if api.qualified_name() == "String.raw" {
             return self.string_raw_targets(id);
+        }
+        if api.qualified_name() == "Date.prototype.toJSON" {
+            return self.date_json_targets(api, call, id, class);
         }
         if api.qualified_name() == "Object.groupBy" {
             return self
@@ -5359,6 +5386,48 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         targets.dedup_by_key(|node| node.id());
         targets
     }
+    /// Date.toJSON is generic. Its Number-only nonfinite branch precedes
+    /// even the Get of toISOString; other primitive types are not ToNumber'd.
+    fn date_json_targets(
+        &self,
+        api: StandardCallable,
+        call: Node<'a>,
+        at: usize,
+        class: Option<(Node<'a>, Option<&HashMap<String, FieldMask>>)>,
+    ) -> Vec<Node<'a>> {
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        let Some(receiver) = self.coercion_receiver(api, call) else {
+            return Vec::new();
+        };
+        let receiver = index.value(receiver);
+        if receiver.kind.is_nullish() {
+            return Vec::new();
+        }
+        let (mut targets, outcome) = self.primitive_effects(receiver, at, false, class);
+        if outcome == CoercionReturn::Abrupt
+            || matches!(outcome, CoercionReturn::Primitive(Some(value)) if index.number_nonfinite(value) == Some(true))
+        {
+            return targets;
+        }
+        let masks = class.and_then(|(_, masks)| masks);
+        let class = class.and_then(|(class, _)| index.node_id(class));
+        let (method, abrupt) = self.source_property_get(
+            receiver,
+            &Key::Name(Cow::Borrowed("toISOString")),
+            at,
+            class,
+            masks,
+            &mut targets,
+        );
+        if !abrupt {
+            self.source_method_result(method, at, &mut targets);
+        }
+        targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
+        targets.dedup_by_key(|node| node.id());
+        targets
+    }
     fn primitive_targets(
         &self,
         receiver: Value,
@@ -5379,7 +5448,10 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             return (Vec::new(), CoercionReturn::Unknown);
         };
         let direct = index.coercion_value_return(receiver);
-        if matches!(direct, CoercionReturn::Primitive | CoercionReturn::Symbol) {
+        if matches!(
+            direct,
+            CoercionReturn::Primitive(_) | CoercionReturn::Symbol
+        ) {
             // Symbol is a successful ToPrimitive result. The actual consumer
             // decides whether it accepts that primitive (e.g. ToPropertyKey)
             // or throws (e.g. String.raw's ToString).
@@ -5407,7 +5479,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                     ..
                 } => {
                     targets.push(declaration);
-                    let returned = index.coercion_source_return(declaration);
+                    let returned = index.coercion_source_return(declaration, at);
                     return (
                         targets,
                         if returned == CoercionReturn::Object {
@@ -5490,7 +5562,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                     ..
                 } => {
                     targets.push(declaration);
-                    index.coercion_source_return(declaration)
+                    index.coercion_source_return(declaration, at)
                 }
                 CallableProof::Source {
                     declaration,
@@ -5512,7 +5584,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             };
             if matches!(
                 returned,
-                CoercionReturn::Primitive | CoercionReturn::Symbol | CoercionReturn::Abrupt
+                CoercionReturn::Primitive(_) | CoercionReturn::Symbol | CoercionReturn::Abrupt
             ) {
                 outcome = if prior_can_succeed || !exotic_absent {
                     CoercionReturn::Unknown
@@ -5567,12 +5639,12 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 ) {
                     CoercionReturn::Abrupt
                 } else {
-                    CoercionReturn::Primitive
+                    CoercionReturn::Primitive(None)
                 }
             }
             "Function.prototype.toString" => match self.callable_value(receiver, 0) {
                 CallableProof::Source { .. } | CallableProof::Intrinsic(_) => {
-                    CoercionReturn::Primitive
+                    CoercionReturn::Primitive(None)
                 }
                 CallableProof::NonCallable => CoercionReturn::Abrupt,
                 CallableProof::Unknown => CoercionReturn::Unknown,
@@ -5683,7 +5755,9 @@ impl<'a, 'v> Index<'a, 'v> {
                     .visibility
                     .binding_at(text(record.node, self.source), record.node.start_byte())
                 else {
-                    return false;
+                    // Only the existing unshadowed/unmutated global resolver
+                    // can supply this numeric constant identity.
+                    return numeric_global(self.values[value]).is_some();
                 };
                 if binding
                     .identifier
@@ -5757,7 +5831,7 @@ impl<'a, 'v> Index<'a, 'v> {
         // Other captured activation lifetimes require unavailable context.
         false
     }
-    fn coercion_source_return(&self, declaration: Node<'_>) -> CoercionReturn {
+    fn coercion_source_return(&self, declaration: Node<'_>, at: usize) -> CoercionReturn {
         if matches!(
             source_function(declaration),
             Some(Function::Async | Function::Generator | Function::AsyncGenerator)
@@ -5768,26 +5842,85 @@ impl<'a, 'v> Index<'a, 'v> {
             .node_id(declaration)
             .and_then(|id| self.getter_returns.get(&id))
         {
-            Some(GetterReturn::Undefined) => CoercionReturn::Primitive,
+            Some(GetterReturn::Undefined) => CoercionReturn::Primitive(Some(Value {
+                kind: Kind::Undefined,
+                root: None,
+            })),
             Some(GetterReturn::Abrupt) => CoercionReturn::Abrupt,
-            Some(GetterReturn::Value(value)) => self.coercion_value_return(self.values[*value]),
+            Some(GetterReturn::Value(value)) => {
+                let returned = self.coercion_value_return(self.values[*value]);
+                match returned {
+                    CoercionReturn::Primitive(_)
+                        if !self.constant_return_ready(*value, declaration.start_byte(), at) =>
+                    {
+                        CoercionReturn::Primitive(None)
+                    }
+                    _ => returned,
+                }
+            }
             _ => CoercionReturn::Unknown,
         }
     }
-    fn coercion_value_return(&self, value: Value) -> CoercionReturn {
+    /// A bounded literal/constant proof in the existing source value authority;
+    /// this does not evaluate arithmetic or classify opaque Number producers.
+    fn number_nonfinite(&self, value: Value) -> Option<bool> {
+        if numeric_global(value).is_some() {
+            return Some(true);
+        }
         if matches!(value.kind, Kind::Unsigned(_)) {
-            return CoercionReturn::Primitive;
+            return Some(false);
+        }
+        let Root::Node(id) = value.root? else {
+            return None;
+        };
+        let node = self.nodes[id].node;
+        if node.kind() != "number" || node.has_error() {
+            return None;
+        }
+        let literal = text(node, self.source);
+        if literal.ends_with('n') {
+            return None;
+        }
+        // The existing exact integer-key proof covers common integral values.
+        if self
+            .expression_key(node)
+            .as_ref()
+            .and_then(canonical_index_key)
+            .is_some()
+        {
+            return Some(false);
+        }
+        // CST-valid decimal literals have the same finite/overflow boundary as
+        // binary64 parsing. Radix spellings and unsupported syntax stay Unknown.
+        if !literal.bytes().all(|byte| {
+            byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-' | b'_')
+        }) {
+            return None;
+        }
+        let decimal = if literal.contains('_') {
+            Cow::Owned(literal.replace('_', ""))
+        } else {
+            Cow::Borrowed(literal)
+        };
+        decimal
+            .parse::<f64>()
+            .ok()
+            .map(|number| !number.is_finite())
+    }
+    fn coercion_value_return(&self, value: Value) -> CoercionReturn {
+        if matches!(value.kind, Kind::Unsigned(_)) || numeric_global(value).is_some() {
+            return CoercionReturn::Primitive(Some(value));
         }
         if matches!(value.kind, Kind::Symbol(_) | Kind::UniqueSymbol(_)) {
             return CoercionReturn::Symbol;
         }
         if value.kind.is_nullish() {
-            return CoercionReturn::Primitive;
+            return CoercionReturn::Primitive(Some(value));
         }
         if let Some(Root::Node(id)) = value.root {
             match self.nodes[id].node.kind() {
                 "number" | "string" | "template_string" | "true" | "false" | "null" => {
-                    return CoercionReturn::Primitive;
+                    return CoercionReturn::Primitive(Some(value));
                 }
                 "object" | "array" | "new_expression" => return CoercionReturn::Object,
                 _ => {}

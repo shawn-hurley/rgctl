@@ -12,7 +12,7 @@ Inspect the existing implementation before adding a helper. Extend the component
 
 For source conversion hooks, resolve class identity and field masks for the actual operand being converted. Reuse the common operand-role projection: a Reflect descriptor key is argument 1, while the Proxy target and handler are separate objects. Context for one operand must not drive lookup on another. Preserve known argument positions before the first spread.
 
-Keep exact null and undefined facts through the existing source value solver. GetMethod and other nullish consumers accept their union; prototype validation and accessor descriptor validation require the specific primitive. Unknown, shadowed and uninitialized values never become undefined by default.
+Keep exact null and undefined facts through the existing source value solver. GetMethod and other nullish consumers accept their union; prototype validation and accessor descriptor validation require the specific primitive. Unknown, shadowed and uninitialized values never become undefined by default. Preserve ready primitive return evidence inside the common conversion result when an API branches on it. Date JSON conversion tests finiteness only for actual Numbers before looking up toISOString; string, Symbol and BigInt results must not be coerced to Number for that gate. Unsupported numeric forms stay Unknown.
 
 Node inventory indexes, source byte offsets, function-local `ExpressionId`s and graph UUIDs identify different things. Pass the coordinate expected by the existing lookup; qualify local expression IDs with their function. A source position must not be used as an index into the per-file node inventory.
 
