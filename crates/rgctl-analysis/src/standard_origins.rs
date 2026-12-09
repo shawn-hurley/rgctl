@@ -178,8 +178,23 @@ struct CallbackOperands {
     return_partial: bool,
 }
 type SummaryObservationKey = ((Uuid, u32, Uuid, (u8, Uuid, u32)), ValueTransferKey);
+/// A language-defined call of a method read from this actual receiver. The
+/// selected method value stays separate from the outer invocation result.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ReceiverDelegate {
+    target: InvocationTarget,
+    receiver: ValueRef,
+    member: MemoryMember,
+}
 #[derive(Default)]
 pub(super) struct StandardState {
+    delegate_receivers: FxHashMap<ValueRef, Vec<ReceiverDelegate>>,
+    delegate_objects: FxHashMap<(OriginId, MemoryMember), Vec<ReceiverDelegate>>,
+    delegate_values: FxHashMap<ValueRef, Vec<ReceiverDelegate>>,
+    delegate_invocations: FxHashSet<ReceiverDelegate>,
+    delegate_receiver_bindings: FxHashSet<(OriginId, ReceiverDelegate)>,
+    delegate_stores: FxHashSet<(ValueRef, ReceiverDelegate)>,
+    delegate_bindings: FxHashSet<(ReceiverDelegate, CallableValue, Option<usize>)>,
     callbacks_by_value: HashMap<ValueRef, Vec<ArrayCallbackInvocation>>,
     element_copies: HashMap<ValueRef, Vec<ElementCopy>>,
     copies_by_origin: HashMap<OriginId, Vec<ElementCopy>>,
@@ -215,7 +230,232 @@ pub(super) struct StandardState {
     factory_sources: FxHashMap<ValueRef, Vec<(Arc<ArrayFactoryInvocation>, CallableValue)>>,
     factory_source_bindings: FxHashSet<(Arc<ArrayFactoryInvocation>, CallableValue)>,
 }
+fn receiver_delegate_member(api: StandardCallable) -> Option<&'static str> {
+    static POLICIES: OnceLock<[(StandardCallable, &str); 2]> = OnceLock::new();
+    POLICIES
+        .get_or_init(|| {
+            [
+                (
+                    StandardCallable::from_qualified_name("Object.prototype.toLocaleString")
+                        .expect("fixed ECMAScript catalog identity"),
+                    "toString",
+                ),
+                (
+                    StandardCallable::from_qualified_name("Array.prototype.toString")
+                        .expect("fixed ECMAScript catalog identity"),
+                    "join",
+                ),
+            ]
+        })
+        .iter()
+        .find_map(|&(candidate, member)| (candidate == api).then_some(member))
+}
 impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
+    fn standard_receiver_delegate(&mut self, target: InvocationTarget, member: &str) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            return true;
+        };
+        if call.kind != InvocationKind::Call
+            || !matches!(
+                cfg.operands.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            )
+        {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let receiver = if let Some(actuals) = self.invocation.actuals.get(&target) {
+            if actuals.constructed {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                return true;
+            }
+            actuals.receiver
+        } else {
+            call.receiver.map(|expression| ValueRef {
+                function: target.call.caller,
+                expression,
+            })
+        };
+        let Some(receiver) = receiver else {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        };
+        if self.field_names.len() >= self.limits.max_transfers
+            && !self.field_names.contains_key(member)
+        {
+            self.limit();
+            return true;
+        }
+        let next = self.field_names.len() as u32;
+        let member =
+            MemoryMember::Field(*self.field_names.entry(member.to_owned()).or_insert(next));
+        let invocation = ReceiverDelegate {
+            target,
+            receiver,
+            member,
+        };
+        if self.standard.delegate_invocations.contains(&invocation) {
+            return true;
+        }
+        if self.standard.delegate_invocations.len() >= self.limits.max_targets {
+            self.limit();
+            return true;
+        }
+        self.standard.delegate_invocations.insert(invocation);
+        self.standard
+            .delegate_receivers
+            .entry(receiver)
+            .or_default()
+            .push(invocation);
+        // Native memory has positive stores, not a proof of property absence,
+        // accessor completion, or noncallable-join fallback. Qualify that scope.
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&receiver)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                break;
+            }
+            self.bind_receiver_delegate(origin, invocation);
+        }
+        true
+    }
+    fn bind_receiver_delegate(&mut self, object: OriginId, invocation: ReceiverDelegate) {
+        // ToObject does not turn writes to a primitive source value into
+        // properties of the boxed receiver. Reuse the existing origin capability
+        // proof; opaque origins remain possible objects with qualified behavior.
+        match self.weak_reference_origin(object) {
+            Some(false) => return,
+            Some(true) => {}
+            None => self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                invocation.target.call,
+            )),
+        }
+        if self
+            .standard
+            .delegate_receiver_bindings
+            .contains(&(object, invocation))
+        {
+            return;
+        }
+        if self.standard.delegate_receiver_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .delegate_receiver_bindings
+            .insert((object, invocation));
+        self.standard
+            .delegate_objects
+            .entry((object, invocation.member))
+            .or_default()
+            .push(invocation);
+        let mut stores: Vec<_> = self
+            .field_stores
+            .get(&(object, invocation.member))
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        stores.sort_by_key(|value| (value.function, value.expression.0));
+        for source in stores {
+            if !self.step() {
+                break;
+            }
+            self.subscribe_receiver_delegate(source, invocation);
+        }
+    }
+    fn subscribe_receiver_delegate(&mut self, value: ValueRef, invocation: ReceiverDelegate) {
+        if self.standard.delegate_stores.contains(&(value, invocation)) {
+            return;
+        }
+        if self.standard.delegate_stores.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.delegate_stores.insert((value, invocation));
+        self.standard
+            .delegate_values
+            .entry(value)
+            .or_default()
+            .push(invocation);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&value)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                break;
+            }
+            // Replay through the same callable activation path as later facts.
+            self.queue.push_back((value, origin));
+        }
+    }
+    fn receiver_delegate_value(&mut self, value: ValueRef, binding: CallableValue) {
+        for invocation in self
+            .standard
+            .delegate_values
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            let variants = match self.callback_bound_arguments(binding) {
+                invocation_origins::CallbackBoundArguments::Unbound => {
+                    vec![(None, Some(invocation.receiver), Vec::new())]
+                }
+                invocation_origins::CallbackBoundArguments::Known(variants) => variants
+                    .into_iter()
+                    .map(|(index, bound)| (Some(index), bound.receiver, bound.prefix))
+                    .collect(),
+                invocation_origins::CallbackBoundArguments::Unknown => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.target.call,
+                    ));
+                    continue;
+                }
+            };
+            for (variant, receiver, prefix) in variants {
+                if !self.step() {
+                    return;
+                }
+                let key = (invocation, binding, variant);
+                if self.standard.delegate_bindings.contains(&key) {
+                    continue;
+                }
+                if self.standard.delegate_bindings.len() >= self.limits.max_targets {
+                    self.limit();
+                    return;
+                }
+                self.standard.delegate_bindings.insert(key);
+                // Neither API forwards its outer arguments. A bound method
+                // still supplies its captured prefix and bound receiver.
+                self.install_adapted(
+                    invocation.target.call,
+                    binding,
+                    binding.origin,
+                    prefix,
+                    receiver,
+                    false,
+                );
+            }
+        }
+    }
     pub(super) fn standard_library_call(&mut self, target: InvocationTarget) -> bool {
         static ERROR: OnceLock<StandardCallable> = OnceLock::new();
         static AGGREGATE: OnceLock<StandardCallable> = OnceLock::new();
@@ -237,6 +477,9 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             })
         {
             return self.standard_error_cause(target, true);
+        }
+        if let Some(member) = receiver_delegate_member(api) {
+            return self.standard_receiver_delegate(target, member);
         }
         if let Some(role) = weak_reference_role(api) {
             return self.standard_weak_reference(target, role);
@@ -1395,6 +1638,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
     }
     pub(super) fn standard_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        self.receiver_delegate_value(value, binding);
         self.array_factory_value(value, binding);
         self.fixed_callback_value(value, binding);
 
@@ -1877,6 +2121,18 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .push(target);
     }
     pub(super) fn standard_fact(&mut self, value: ValueRef, origin: OriginId) {
+        for invocation in self
+            .standard
+            .delegate_receivers
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.bind_receiver_delegate(origin, invocation);
+        }
         if self.derived_array_origin(origin) {
             for invocation in self
                 .standard
@@ -2364,6 +2620,18 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         member: MemoryMember,
         source: ValueRef,
     ) {
+        for invocation in self
+            .standard
+            .delegate_objects
+            .get(&(object, member))
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.subscribe_receiver_delegate(source, invocation);
+        }
         let mut results = self
             .standard
             .copies_by_origin

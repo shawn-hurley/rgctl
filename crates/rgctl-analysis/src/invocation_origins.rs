@@ -395,7 +395,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 .collect(),
         )
     }
-    fn install_adapted(
+    pub(super) fn install_adapted(
         &mut self,
         call: CallRef,
         binding: CallableValue,
