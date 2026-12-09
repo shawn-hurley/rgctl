@@ -219,8 +219,37 @@ struct StringInputTransfer {
     to: ValueRef,
     target: InvocationTarget,
 }
+/// Actual canonical reject allocation and its unassimilated reason.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PromiseRejection {
+    target: InvocationTarget,
+    result: ValueRef,
+    reason: CallbackActual,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RejectionReaction {
+    target: InvocationTarget,
+    receiver: ValueRef,
+    callback: ValueRef,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RejectionCallback {
+    reaction: RejectionReaction,
+    reason: CallbackActual,
+}
 #[derive(Default)]
 pub(super) struct StandardState {
+    reject_constructors: FxHashMap<ValueRef, Vec<PromiseRejection>>,
+    reject_invocations: FxHashSet<(ValueRef, PromiseRejection)>,
+    reject_ready: FxHashSet<PromiseRejection>,
+    rejected_undefined: FxHashSet<OriginId>,
+    rejection_receivers: FxHashMap<ValueRef, Vec<RejectionReaction>>,
+    rejection_invocations: FxHashSet<RejectionReaction>,
+    rejection_objects: FxHashMap<OriginId, Vec<RejectionReaction>>,
+    rejection_object_bindings: FxHashSet<(OriginId, RejectionReaction)>,
+    rejection_callbacks: FxHashMap<ValueRef, Vec<RejectionCallback>>,
+    rejection_subscriptions: FxHashSet<RejectionCallback>,
+    rejection_bindings: FxHashSet<(RejectionCallback, CallableValue, Option<usize>)>,
     string_inputs: FxHashMap<ValueRef, Vec<StringInputTransfer>>,
     string_input_subscriptions: FxHashSet<StringInputTransfer>,
     string_input_bindings: FxHashSet<(StringInputTransfer, OriginId)>,
@@ -793,21 +822,21 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
         true
     }
-    fn supplied_constructor_value(&mut self, value: ValueRef, binding: CallableValue) {
+    fn canonical_promise_constructor(&self, binding: CallableValue) -> bool {
         let Some(api) = self.icfg.call_graph().standard_callable(binding.callee) else {
-            return;
+            return false;
         };
         static PROMISE: OnceLock<StandardCallable> = OnceLock::new();
-        if api
-            != *PROMISE.get_or_init(|| {
-                StandardCallable::from_qualified_name("Promise")
-                    .expect("fixed ECMAScript catalog identity")
-            })
-            || !matches!(
-                self.callback_bound_arguments(binding),
-                invocation_origins::CallbackBoundArguments::Unbound
-            )
-        {
+        api == *PROMISE.get_or_init(|| {
+            StandardCallable::from_qualified_name("Promise")
+                .expect("fixed ECMAScript catalog identity")
+        }) && matches!(
+            self.callback_bound_arguments(binding),
+            invocation_origins::CallbackBoundArguments::Unbound
+        )
+    }
+    fn supplied_constructor_value(&mut self, value: ValueRef, binding: CallableValue) {
+        if !self.canonical_promise_constructor(binding) {
             return;
         }
         for invocation in self
@@ -1054,6 +1083,24 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         {
             return self.standard_error_cause(target, true);
         }
+        static REJECT: OnceLock<StandardCallable> = OnceLock::new();
+        static THEN: OnceLock<StandardCallable> = OnceLock::new();
+        if api
+            == *REJECT.get_or_init(|| {
+                StandardCallable::from_qualified_name("Promise.reject")
+                    .expect("fixed ECMAScript catalog identity")
+            })
+        {
+            return self.standard_promise_rejection(target, false);
+        }
+        if api
+            == *THEN.get_or_init(|| {
+                StandardCallable::from_qualified_name("Promise.prototype.then")
+                    .expect("fixed ECMAScript catalog identity")
+            })
+        {
+            return self.standard_promise_rejection(target, true);
+        }
         static TRY: OnceLock<StandardCallable> = OnceLock::new();
         if api
             == *TRY.get_or_init(|| {
@@ -1143,6 +1190,347 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             }));
         }
         self.standard_array_policy(target, result_kind, result, receiver, &args)
+    }
+    /// Retain only explicit rejection and the supplied rejection reaction.
+    /// Fulfillment, propagation through absent handlers and species/completion
+    /// outcomes remain qualified; a callback return never aliases a Promise.
+    fn standard_promise_rejection(&mut self, target: InvocationTarget, then: bool) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            return true;
+        };
+        if call.kind != InvocationKind::Call
+            || !matches!(
+                cfg.operands.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            )
+        {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let (receiver, arguments, unknown_tail) =
+            if let Some(actuals) = self.invocation.actuals.get(&target) {
+                if actuals.constructed {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                    return true;
+                }
+                (
+                    actuals.receiver,
+                    actuals
+                        .arguments
+                        .iter()
+                        .map(|&(value, _)| value)
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+            } else {
+                let raw = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+                let known = raw
+                    .iter()
+                    .take_while(|argument| argument.kind == ArgumentKind::Positional)
+                    .count();
+                (
+                    call.receiver.map(|expression| ValueRef {
+                        function: target.call.caller,
+                        expression,
+                    }),
+                    raw[..known]
+                        .iter()
+                        .map(|argument| ValueRef {
+                            function: target.call.caller,
+                            expression: argument.value,
+                        })
+                        .collect(),
+                    known != raw.len(),
+                )
+            };
+        // No scheduler, fulfillment, custom constructor capabilities, species,
+        // or reaction completion is inferred from this narrow payload model.
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        let Some(receiver) = receiver else {
+            return true;
+        };
+        if then {
+            let Some(&callback) = arguments.get(1) else {
+                return true;
+            };
+            let reaction = RejectionReaction {
+                target,
+                receiver,
+                callback,
+            };
+            if self.standard.rejection_invocations.contains(&reaction) {
+                return true;
+            }
+            if self.standard.rejection_invocations.len() >= self.limits.max_targets {
+                self.limit();
+                return true;
+            }
+            self.standard.rejection_invocations.insert(reaction);
+            self.standard
+                .rejection_receivers
+                .entry(receiver)
+                .or_default()
+                .push(reaction);
+            let mut origins: Vec<_> = self
+                .facts
+                .get(&receiver)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            origins.sort_by_key(|origin| origin.0);
+            for origin in origins {
+                if !self.step() {
+                    break;
+                }
+                self.bind_rejection_receiver(origin, reaction);
+            }
+        } else {
+            let reason = arguments
+                .first()
+                .copied()
+                .map(CallbackActual::Value)
+                .unwrap_or(if unknown_tail {
+                    CallbackActual::Unknown
+                } else {
+                    CallbackActual::Undefined
+                });
+            let invocation = PromiseRejection {
+                target,
+                result,
+                reason,
+            };
+            if self
+                .standard
+                .reject_invocations
+                .contains(&(receiver, invocation))
+            {
+                return true;
+            }
+            if self.standard.reject_invocations.len() >= self.limits.max_targets {
+                self.limit();
+                return true;
+            }
+            self.standard
+                .reject_invocations
+                .insert((receiver, invocation));
+            self.standard
+                .reject_constructors
+                .entry(receiver)
+                .or_default()
+                .push(invocation);
+            let mut origins: Vec<_> = self
+                .facts
+                .get(&receiver)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            origins.sort_by_key(|origin| origin.0);
+            for origin in origins {
+                if !self.step() {
+                    break;
+                }
+                self.queue.push_back((receiver, origin));
+            }
+        }
+        true
+    }
+    fn promise_rejection_constructor(&mut self, value: ValueRef, binding: CallableValue) {
+        if !self.canonical_promise_constructor(binding) {
+            return;
+        }
+        for invocation in self
+            .standard
+            .reject_constructors
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            if !self.standard.reject_ready.insert(invocation) {
+                continue;
+            }
+            let allocation = OriginSeed {
+                value: invocation.result,
+                type_id: None,
+            };
+            self.seed(allocation);
+            let Some(&object) = self.seed_ids.get(&allocation) else {
+                continue;
+            };
+            match invocation.reason {
+                CallbackActual::Value(reason) => self.bind_field(
+                    FieldAccess {
+                        member: MemoryMember::Rejected,
+                        value: reason,
+                        store: true,
+                    },
+                    object,
+                ),
+                CallbackActual::Undefined => {
+                    if self.standard.rejected_undefined.len() >= self.limits.max_facts {
+                        self.limit();
+                        return;
+                    }
+                    self.standard.rejected_undefined.insert(object);
+                    for reaction in self
+                        .standard
+                        .rejection_objects
+                        .get(&object)
+                        .cloned()
+                        .unwrap_or_default()
+                    {
+                        if !self.step() {
+                            return;
+                        }
+                        self.subscribe_rejection_callback(RejectionCallback {
+                            reaction,
+                            reason: CallbackActual::Undefined,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn bind_rejection_receiver(&mut self, object: OriginId, reaction: RejectionReaction) {
+        if self
+            .standard
+            .rejection_object_bindings
+            .contains(&(object, reaction))
+        {
+            return;
+        }
+        if self.standard.rejection_object_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .rejection_object_bindings
+            .insert((object, reaction));
+        self.standard
+            .rejection_objects
+            .entry(object)
+            .or_default()
+            .push(reaction);
+        let mut reasons: Vec<_> = self
+            .field_stores
+            .get(&(object, MemoryMember::Rejected))
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        reasons.sort_by_key(|value| (value.function, value.expression.0));
+        for reason in reasons {
+            if !self.step() {
+                return;
+            }
+            self.subscribe_rejection_callback(RejectionCallback {
+                reaction,
+                reason: CallbackActual::Value(reason),
+            });
+        }
+        if self.standard.rejected_undefined.contains(&object) {
+            self.subscribe_rejection_callback(RejectionCallback {
+                reaction,
+                reason: CallbackActual::Undefined,
+            });
+        }
+    }
+    fn subscribe_rejection_callback(&mut self, invocation: RejectionCallback) {
+        if self.standard.rejection_subscriptions.contains(&invocation) {
+            return;
+        }
+        if self.standard.rejection_subscriptions.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.rejection_subscriptions.insert(invocation);
+        let callback = invocation.reaction.callback;
+        self.standard
+            .rejection_callbacks
+            .entry(callback)
+            .or_default()
+            .push(invocation);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&callback)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                return;
+            }
+            self.queue.push_back((callback, origin));
+        }
+    }
+    fn rejection_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        for invocation in self
+            .standard
+            .rejection_callbacks
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            let variants = match self.callback_bound_arguments(binding) {
+                invocation_origins::CallbackBoundArguments::Unbound => {
+                    vec![(None, None, Vec::new())]
+                }
+                invocation_origins::CallbackBoundArguments::Known(variants) => variants
+                    .into_iter()
+                    .map(|(index, bound)| (Some(index), bound.receiver, bound.prefix))
+                    .collect(),
+                invocation_origins::CallbackBoundArguments::Unknown => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.reaction.target.call,
+                    ));
+                    continue;
+                }
+            };
+            for (variant, receiver, prefix) in variants {
+                if !self.step() {
+                    return;
+                }
+                let key = (invocation, binding, variant);
+                if self.standard.rejection_bindings.contains(&key) {
+                    continue;
+                }
+                if self.standard.rejection_bindings.len() >= self.limits.max_targets {
+                    self.limit();
+                    return;
+                }
+                self.standard.rejection_bindings.insert(key);
+                self.bind_summary_callback(
+                    InvocationTarget {
+                        call: invocation.reaction.target.call,
+                        callee: binding.callee,
+                        receiver: receiver
+                            .map(ReceiverSupply::BoundValue)
+                            .unwrap_or(ReceiverSupply::None),
+                    },
+                    &prefix,
+                    &[invocation.reason],
+                    false,
+                    None,
+                );
+            }
+        }
     }
     fn standard_error_cause(&mut self, target: InvocationTarget, aggregate: bool) -> bool {
         let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
@@ -2223,6 +2611,8 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
     }
     pub(super) fn standard_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        self.promise_rejection_constructor(value, binding);
+        self.rejection_callback_value(value, binding);
         self.supplied_constructor_value(value, binding);
         self.supplied_callback_value(value, binding);
         self.receiver_delegate_value(value, binding);
@@ -2708,6 +3098,19 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .push(target);
     }
     pub(super) fn standard_fact(&mut self, value: ValueRef, origin: OriginId) {
+        for reaction in self
+            .standard
+            .rejection_receivers
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.bind_rejection_receiver(origin, reaction);
+        }
+
         for transfer in self
             .standard
             .string_inputs
@@ -3220,6 +3623,23 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         member: MemoryMember,
         source: ValueRef,
     ) {
+        if member == MemoryMember::Rejected {
+            for reaction in self
+                .standard
+                .rejection_objects
+                .get(&object)
+                .cloned()
+                .unwrap_or_default()
+            {
+                if !self.step() {
+                    return;
+                }
+                self.subscribe_rejection_callback(RejectionCallback {
+                    reaction,
+                    reason: CallbackActual::Value(source),
+                });
+            }
+        }
         for invocation in self
             .standard
             .delegate_objects

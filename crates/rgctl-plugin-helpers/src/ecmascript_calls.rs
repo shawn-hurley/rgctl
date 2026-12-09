@@ -251,6 +251,7 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
         api: StandardCallable,
         call: Node<'tree>,
         template: &Relation,
+        entry_abrupt: bool,
         out: &mut Vec<Relation>,
     ) {
         let Some(reference) =
@@ -279,7 +280,9 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                 relation.call_site_start_byte = u32::try_from(call.start_byte()).ok();
                 relation.call_site_byte_len = u16::try_from(call.byte_range().len()).ok();
                 out.push(relation);
-                if let Some(receiver) = crate::ecmascript_invocations::callback_receiver(api, call)
+                if !entry_abrupt
+                    && let Some(receiver) =
+                        crate::ecmascript_invocations::callback_receiver(api, call)
                 {
                     let class = self.receivers.instance_class(receiver, &self.facts);
                     let class =
@@ -292,6 +295,17 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                             .builtin_callback_targets(target, call, receiver, class)
                             .into_iter()
                             .chain(self.facts.numeric_coercion_targets(
+                                target,
+                                call,
+                                Some(receiver),
+                                1,
+                                |operand| {
+                                    self.receivers.instance_class(operand, &self.facts).map(
+                                        |class| (class, self.receivers.instance_field_masks(class)),
+                                    )
+                                },
+                            ))
+                            .chain(self.facts.regexp_coercion_targets(
                                 target,
                                 call,
                                 Some(receiver),
@@ -350,6 +364,19 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                 }
             }
         }
+        // Adapter endpoints preserve the written invocation's selected target;
+        // ordinary API callback edges instead require possible API entry.
+        if entry_abrupt
+            && !matches!(
+                api,
+                StandardCallable::EcmaFunctionCall
+                    | StandardCallable::EcmaFunctionApply
+                    | StandardCallable::EcmaReflectApply
+                    | StandardCallable::EcmaReflectConstruct
+            )
+        {
+            return;
+        }
         relation.standard_call = Some(Box::new(StandardCall {
             callable: api,
             role: StandardCallRole::Callback,
@@ -385,6 +412,14 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                 .chain(
                     self.facts
                         .proxy_introspection_targets(api, call, class, descriptor_class),
+                )
+                .chain(
+                    self.facts
+                        .regexp_coercion_targets(api, call, None, 0, |operand| {
+                            self.receivers
+                                .instance_class(operand, &self.facts)
+                                .map(|class| (class, self.receivers.instance_field_masks(class)))
+                        }),
                 )
                 .chain(self.facts.object_enumeration_targets(api, call))
                 .chain(self.facts.sync_iterator_targets(api, call))
@@ -549,8 +584,11 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
             }
         }
         if let Some((api, template)) = callback_template {
-            self.callback(api, call, &template, out);
-            self.coercion_callbacks(api, call, &template, out);
+            let entry_abrupt = self.facts.call_entry_abrupt(call);
+            self.callback(api, call, &template, entry_abrupt, out);
+            if !entry_abrupt {
+                self.coercion_callbacks(api, call, &template, out);
+            }
         }
         if let Some(invoked) = source_constructor {
             out.push(invoked);
