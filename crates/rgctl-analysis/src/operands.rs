@@ -400,6 +400,10 @@ pub struct FunctionOperands {
     /// Sparse canonical builtin values, distinct from source invocations.
     #[serde(default)]
     pub standard_callable_values: Vec<StandardCallableValueFact>,
+    /// Actual JS/TS primitive String literal producers, in increasing ID order.
+    /// Absence supplies no value-kind or conversion identity proof.
+    #[serde(default)]
+    pub primitive_string_literals: Vec<ExpressionId>,
 }
 
 impl FunctionOperands {
@@ -434,6 +438,23 @@ impl FunctionOperands {
             {
                 return false;
             }
+        }
+        if !self.primitive_string_literals.is_empty() && !ecmascript
+            || self.primitive_string_literals.len() > self.expressions.len()
+            || !self
+                .primitive_string_literals
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0)
+            || !self.primitive_string_literals.iter().all(|id| {
+                self.expressions
+                    .get(id.0 as usize)
+                    .is_some_and(|expression| {
+                        expression.kind == ExpressionKind::Literal
+                            && expression.span.is_some_and(|span| span.start < span.end)
+                    })
+            })
+        {
+            return false;
         }
         self.expressions.iter().all(|e| {
             e.inputs.slice(&self.inputs).is_some()

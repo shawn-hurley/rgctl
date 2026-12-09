@@ -45,8 +45,8 @@ static NEXT_ARCHIVE_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Magic bytes for CFG/PDG archive files (`RBCP`).
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"RBCP";
-/// Current archive format (v17 = initialization and environment operands).
-pub const ARCHIVE_VERSION: u32 = 19;
+/// Current archive format (v20 = primitive String literal operand proof).
+pub const ARCHIVE_VERSION: u32 = 20;
 /// Legacy monolithic bincode payload.
 pub const ARCHIVE_VERSION_V1: u32 = 1;
 /// Legacy header-TOC format.

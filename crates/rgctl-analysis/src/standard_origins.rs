@@ -181,6 +181,8 @@ type SummaryObservationKey = ((Uuid, u32, Uuid, (u8, Uuid, u32)), ValueTransferK
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CallbackActual {
     Value(ValueRef),
+    /// ToString can preserve only proven String producer origins.
+    StringInput(Option<ValueRef>),
     Undefined,
     Unknown,
 }
@@ -189,7 +191,7 @@ impl CallbackActual {
         match self {
             Self::Value(value) => BindingSource::Expression(value),
             Self::Undefined => BindingSource::Implicit(ImplicitValue::Undefined),
-            Self::Unknown => BindingSource::Implicit(ImplicitValue::Unknown),
+            Self::Unknown | Self::StringInput(_) => BindingSource::Implicit(ImplicitValue::Unknown),
         }
     }
 }
@@ -209,9 +211,19 @@ struct ReceiverDelegate {
     receiver: ValueRef,
     member: MemoryMember,
     rejection: Option<CallbackActual>,
+    exec_input: Option<CallbackActual>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StringInputTransfer {
+    from: ValueRef,
+    to: ValueRef,
+    target: InvocationTarget,
 }
 #[derive(Default)]
 pub(super) struct StandardState {
+    string_inputs: FxHashMap<ValueRef, Vec<StringInputTransfer>>,
+    string_input_subscriptions: FxHashSet<StringInputTransfer>,
+    string_input_bindings: FxHashSet<(StringInputTransfer, OriginId)>,
     supplied_constructors: FxHashMap<ValueRef, Vec<Arc<SuppliedCallback>>>,
     supplied_ready: FxHashSet<Arc<SuppliedCallback>>,
     supplied_callbacks: FxHashMap<ValueRef, Vec<Arc<SuppliedCallback>>>,
@@ -261,10 +273,15 @@ pub(super) struct StandardState {
     factory_source_bindings: FxHashSet<(Arc<ArrayFactoryInvocation>, CallableValue)>,
 }
 fn receiver_delegate_member(api: StandardCallable) -> Option<&'static str> {
-    static POLICIES: OnceLock<[(StandardCallable, &str); 3]> = OnceLock::new();
+    static POLICIES: OnceLock<[(StandardCallable, &str); 4]> = OnceLock::new();
     POLICIES
         .get_or_init(|| {
             [
+                (
+                    StandardCallable::from_qualified_name("RegExp.prototype.test")
+                        .expect("fixed ECMAScript catalog identity"),
+                    "exec",
+                ),
                 (
                     StandardCallable::from_qualified_name("Promise.prototype.catch")
                         .expect("fixed ECMAScript catalog identity"),
@@ -352,6 +369,23 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         } else {
             None
         };
+        let exec_input = if member == "exec" {
+            let input = if let Some(actuals) = self.invocation.actuals.get(&target) {
+                actuals.arguments.first().map(|&(value, _)| value)
+            } else {
+                call.arguments
+                    .slice(&cfg.operands.arguments)
+                    .and_then(|arguments| arguments.first())
+                    .filter(|argument| argument.kind == ArgumentKind::Positional)
+                    .map(|argument| ValueRef {
+                        function: target.call.caller,
+                        expression: argument.value,
+                    })
+            };
+            Some(CallbackActual::StringInput(input))
+        } else {
+            None
+        };
         let next = self.field_names.len() as u32;
         let member =
             MemoryMember::Field(*self.field_names.entry(member.to_owned()).or_insert(next));
@@ -360,6 +394,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             receiver,
             member,
             rejection,
+            exec_input,
         };
         if self.standard.delegate_invocations.contains(&invocation) {
             return true;
@@ -507,6 +542,22 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     return;
                 }
                 self.standard.delegate_bindings.insert(key);
+                if let Some(input) = invocation.exec_input {
+                    self.bind_summary_callback(
+                        InvocationTarget {
+                            call: invocation.target.call,
+                            callee: binding.callee,
+                            receiver: receiver
+                                .map(ReceiverSupply::BoundValue)
+                                .unwrap_or(ReceiverSupply::None),
+                        },
+                        &prefix,
+                        &[input],
+                        false,
+                        None,
+                    );
+                    continue;
+                }
                 if let Some(rejection) = invocation.rejection {
                     let Some(cfg) = self.icfg.get_cfg(invocation.target.call.caller) else {
                         continue;
@@ -549,6 +600,87 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 );
             }
         }
+    }
+    fn subscribe_string_input(&mut self, transfer: StringInputTransfer) {
+        if self.standard.string_input_subscriptions.contains(&transfer) {
+            return;
+        }
+        if self.standard.string_input_subscriptions.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.string_input_subscriptions.insert(transfer);
+        self.standard
+            .string_inputs
+            .entry(transfer.from)
+            .or_default()
+            .push(transfer);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&transfer.from)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                return;
+            }
+            self.string_input_origin(transfer, origin);
+        }
+    }
+    fn string_input_origin(&mut self, transfer: StringInputTransfer, origin: OriginId) {
+        let proven = self.ordinary_origin_value(origin).is_some_and(|producer| {
+            self.icfg.get_cfg(producer.function).is_some_and(|cfg| {
+                cfg.operands
+                    .primitive_string_literals
+                    .binary_search_by_key(&producer.expression.0, |id| id.0)
+                    .is_ok()
+            })
+        });
+        if !proven {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                transfer.target.call,
+            ));
+            return;
+        }
+        if self
+            .standard
+            .string_input_bindings
+            .contains(&(transfer, origin))
+        {
+            return;
+        }
+        if self.standard.string_input_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .string_input_bindings
+            .insert((transfer, origin));
+        let binding = ValueTransfer {
+            from: BindingSource::Expression(transfer.from),
+            to: transfer.to,
+            kind: TransferKind::ActualToFormal,
+        };
+        if self.observe_summary_transfer(transfer.target, binding) {
+            if self.output.transfers.len() >= self.limits.max_transfers {
+                self.limit();
+                return;
+            }
+            self.output.transfers.push(OriginTransfer {
+                from: transfer.from,
+                to: transfer.to,
+                cause: OriginTransferCause::Invocation {
+                    target: transfer.target,
+                    kind: binding.kind,
+                },
+            });
+        }
+        // Deliberately no adjacency edge: another origin arriving on the same
+        // actual may be an object whose generated String has different identity.
+        self.fact(transfer.to, origin);
     }
     fn standard_supplied_callback(&mut self, target: InvocationTarget) -> bool {
         let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
@@ -808,7 +940,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                                 CallbackActual::Undefined
                             })
                     };
-                    let kind = if matches!(actual, CallbackActual::Value(_)) {
+                    let kind = if matches!(
+                        actual,
+                        CallbackActual::Value(_) | CallbackActual::StringInput(_)
+                    ) {
                         TransferKind::ActualToFormal
                     } else {
                         TransferKind::ImplicitToFormal
@@ -823,8 +958,19 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     continue;
                 }
             };
+            if let CallbackActual::StringInput(input) = actual {
+                if let Some(from) = input {
+                    self.subscribe_string_input(StringInputTransfer { from, to, target });
+                } else {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                }
+                // A successful ToString produces a defined String, even when
+                // its identity has no supported source producer. No default.
+                continue;
+            }
             let default_possible = match actual {
                 CallbackActual::Undefined | CallbackActual::Unknown => true,
+                CallbackActual::StringInput(_) => false,
                 CallbackActual::Value(value) => {
                     self.icfg.get_cfg(value.function).is_none_or(|cfg| {
                         !crate::call_bindings::definitely_defined(
@@ -2562,6 +2708,19 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .push(target);
     }
     pub(super) fn standard_fact(&mut self, value: ValueRef, origin: OriginId) {
+        for transfer in self
+            .standard
+            .string_inputs
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.string_input_origin(transfer, origin);
+        }
+
         for invocation in self
             .standard
             .delegate_receivers

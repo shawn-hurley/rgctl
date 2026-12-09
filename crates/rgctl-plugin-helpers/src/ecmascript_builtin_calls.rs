@@ -623,6 +623,8 @@ struct Record<'a> {
     function_owner: Option<usize>,
     // Source execution ownership is distinct from lexical/native syntax scope.
     execution_owner: Option<usize>,
+    // A var initializer can have run on a prior iteration in this owner.
+    repeated: bool,
 }
 /// Immutable source selections produced from one bounded indexed traversal.
 #[derive(Default)]
@@ -925,7 +927,8 @@ pub(crate) fn native_source_projection(
     }
 }
 
-fn erased_type(node: Node<'_>) -> bool {
+/// Shared erased-TypeScript subtree boundary for source and native lowering.
+pub fn erased_type(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
         "type_annotation"
@@ -2959,7 +2962,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
     ) -> Self {
         let mut nodes = Vec::new();
         let mut ids = HashMap::new();
-        let mut pending = vec![(root, 0usize, false, false, None, None, None, None)];
+        let mut pending = vec![(root, 0usize, false, false, None, None, None, None, false)];
         let mut incomplete = false;
         while let Some((
             node,
@@ -2970,6 +2973,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             function_owner,
             execution_owner,
             class_execution,
+            repeated,
         )) = pending.pop()
         {
             if erased_type(node) {
@@ -2988,6 +2992,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 dynamic_scope,
                 function_owner,
                 execution_owner,
+                repeated,
             });
             let nested =
                 in_function || source_function(node).is_some_and(|kind| kind != Function::Class);
@@ -3072,6 +3077,18 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                     },
                     child_execution_owner,
                     class_execution,
+                    // A fresh callable/initializer owner has a fresh local
+                    // activation; computed keys retaining the outer owner do
+                    // retain its loop qualification. No runtime loop is run.
+                    child_execution_owner == execution_owner
+                        && (repeated
+                            || matches!(
+                                node.kind(),
+                                "for_statement"
+                                    | "for_in_statement"
+                                    | "while_statement"
+                                    | "do_statement"
+                            )),
                 ));
             }
         }
@@ -4767,12 +4784,68 @@ impl<'a, 'v> Index<'a, 'v> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NumericApi {
+    ViewSet { bigint: bool },
+    Notify,
+    Wait,
+}
+#[derive(Clone, Copy)]
+enum NumericConversion {
+    Index,
+    Number,
+    BigInt,
+    EitherNumeric,
+}
+fn numeric_api(api: StandardCallable) -> Option<NumericApi> {
+    static POLICIES: OnceLock<HashMap<StandardCallable, NumericApi>> = OnceLock::new();
+    POLICIES
+        .get_or_init(|| {
+            let mut policies = HashMap::new();
+            for name in [
+                "DataView.prototype.setInt8",
+                "DataView.prototype.setUint8",
+                "DataView.prototype.setInt16",
+                "DataView.prototype.setUint16",
+                "DataView.prototype.setInt32",
+                "DataView.prototype.setUint32",
+                "DataView.prototype.setFloat16",
+                "DataView.prototype.setFloat32",
+                "DataView.prototype.setFloat64",
+            ] {
+                if let Some(api) = StandardCallable::from_qualified_name(name) {
+                    policies.insert(api, NumericApi::ViewSet { bigint: false });
+                }
+            }
+            for name in [
+                "DataView.prototype.setBigInt64",
+                "DataView.prototype.setBigUint64",
+            ] {
+                if let Some(api) = StandardCallable::from_qualified_name(name) {
+                    policies.insert(api, NumericApi::ViewSet { bigint: true });
+                }
+            }
+            for (name, policy) in [
+                ("Atomics.notify", NumericApi::Notify),
+                ("Atomics.wait", NumericApi::Wait),
+                ("Atomics.waitAsync", NumericApi::Wait),
+            ] {
+                if let Some(api) = StandardCallable::from_qualified_name(name) {
+                    policies.insert(api, policy);
+                }
+            }
+            policies
+        })
+        .get(&api)
+        .copied()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoercionReturn {
     /// Preserve a ready actual primitive for consumers that branch on its
     /// value. None retains the existing coarse primitive proof.
     Primitive(Option<Value>),
-    Symbol,
+    Symbol(Option<Value>),
     Object,
     Unknown,
     Abrupt,
@@ -4923,7 +4996,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             }
             let (conversions, outcome) = self.primitive_effects(value, at, true, None);
             targets.extend(conversions);
-            if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol) {
+            if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
                 break;
             }
             // Unknown completion retains possible later hooks; it is never a
@@ -5020,7 +5093,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             if prototype.kind != Kind::Null
                 && matches!(
                     index.coercion_value_return(prototype),
-                    CoercionReturn::Primitive(_) | CoercionReturn::Symbol
+                    CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
                 )
             {
                 return targets;
@@ -5074,7 +5147,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         };
         if matches!(
             index.coercion_value_return(attributes),
-            CoercionReturn::Primitive(_) | CoercionReturn::Symbol
+            CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
         ) {
             return true;
         }
@@ -5317,7 +5390,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         }
         let (conversions, outcome) = self.primitive_effects(length, at, false, None);
         targets.extend(conversions);
-        if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol) {
+        if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
             return targets;
         }
         let Some(count) = index.raw_length(length) else {
@@ -5367,7 +5440,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             }
             let (conversions, outcome) = self.primitive_effects(segment, at, true, None);
             targets.extend(conversions);
-            if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol) {
+            if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
                 break;
             }
             if position < count - 1
@@ -5377,7 +5450,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 let (conversions, outcome) =
                     self.primitive_effects(index.values[argument], at, true, None);
                 targets.extend(conversions);
-                if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol) {
+                if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
                     break;
                 }
             }
@@ -5428,6 +5501,159 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         targets.dedup_by_key(|node| node.id());
         targets
     }
+    /// Ordered scalar conversions share the existing ToPrimitive authority.
+    /// The caller supplies class proof for each actual operand independently.
+    /// An adapter supplies its proved receiver and argument prefix offset;
+    /// neither target identity nor expansion is inferred from source spelling.
+    pub(crate) fn numeric_coercion_targets<'m>(
+        &self,
+        api: StandardCallable,
+        call: Node<'a>,
+        adapted_receiver: Option<Node<'a>>,
+        argument_offset: usize,
+        mut class_for: impl FnMut(
+            Node<'a>,
+        ) -> Option<(Node<'a>, Option<&'m HashMap<String, FieldMask>>)>,
+    ) -> Vec<Node<'a>> {
+        let Some(policy) = numeric_api(api) else {
+            return Vec::new();
+        };
+        // These canonical methods have no [[Construct]] entry point.
+        if call.kind() == "new_expression" {
+            return Vec::new();
+        }
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        let Some(at) = index.node_id(call) else {
+            return Vec::new();
+        };
+        let arguments = index.arguments.get(&at).map(Vec::as_slice).unwrap_or(&[]);
+        let arguments = arguments.get(argument_offset..).unwrap_or(&[]);
+        let definite = arguments
+            .iter()
+            .position(|&argument| index.nodes[argument].node.kind() == "spread_element")
+            .unwrap_or(arguments.len());
+        let argument = |position| {
+            if position < definite {
+                index.argument(arguments, position)
+            } else if definite == arguments.len() {
+                Value {
+                    kind: Kind::Undefined,
+                    root: None,
+                }
+            } else {
+                Value::UNKNOWN
+            }
+        };
+        let mut steps = [(0, NumericConversion::Number); 3];
+        let step_count = match policy {
+            NumericApi::ViewSet { bigint } => {
+                let receiver = adapted_receiver.or_else(|| {
+                    call.child_by_field_name("function")
+                        .map(crate::ecmascript_receivers::unparen)
+                        .and_then(|callee| callee.child_by_field_name("object"))
+                });
+                let receiver = match receiver {
+                    Some(receiver) => match index.construction_operand(receiver, at) {
+                        Ok(value) => value,
+                        Err(()) => return Vec::new(),
+                    },
+                    None => Value {
+                        kind: Kind::Undefined,
+                        root: None,
+                    },
+                };
+                if index.internal_brand(receiver, Proto::DataView) == Some(false) {
+                    return Vec::new();
+                }
+                steps[0] = (0, NumericConversion::Index);
+                steps[1] = (
+                    1,
+                    if bigint {
+                        NumericConversion::BigInt
+                    } else {
+                        NumericConversion::Number
+                    },
+                );
+                // littleEndian uses ToBoolean, with no primitive conversion.
+                // Detachment/view bounds are checked only after these steps.
+                2
+            }
+            NumericApi::Notify | NumericApi::Wait => {
+                // A spread before the typed array does not identify later
+                // argument positions; do not read through it by written index.
+                if definite == 0 && !arguments.is_empty() {
+                    return Vec::new();
+                }
+                let array = match arguments.first() {
+                    Some(&array) => match index.construction_operand(index.nodes[array].node, at) {
+                        Ok(value) => value,
+                        Err(()) => return Vec::new(),
+                    },
+                    None => argument(0),
+                };
+                let element = index.waitable_array(array);
+                if element == Some(None) {
+                    return Vec::new();
+                }
+                if matches!(policy, NumericApi::Wait)
+                    && index.typed_array_shared(array) == Some(false)
+                {
+                    return Vec::new();
+                }
+                steps[0] = (1, NumericConversion::Index);
+                if matches!(policy, NumericApi::Notify) {
+                    // Nonshared backing returns zero only AFTER count coercion.
+                    steps[1] = (2, NumericConversion::Number);
+                    2
+                } else {
+                    steps[1] = (
+                        2,
+                        match element {
+                            Some(Some(true)) => NumericConversion::BigInt,
+                            Some(Some(false)) => NumericConversion::Number,
+                            _ => NumericConversion::EitherNumeric,
+                        },
+                    );
+                    steps[2] = (3, NumericConversion::Number);
+                    3
+                }
+            }
+        };
+        let mut targets = Vec::new();
+        for &(position, conversion) in &steps[..step_count] {
+            if position >= definite && definite < arguments.len() {
+                break;
+            }
+            let node = arguments.get(position).map(|&id| index.nodes[id].node);
+            let mut value = argument(position);
+            // Future/opaque scalar aliases cannot establish a TypeError or
+            // range failure at this call. Reuse the common readiness proof.
+            if let Some(node) = node
+                && matches!(
+                    crate::ecmascript_receivers::unparen(node).kind(),
+                    "identifier" | "undefined"
+                )
+                && matches!(
+                    index.coercion_value_return(value),
+                    CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
+                )
+                && !index.constant_value_ready(arguments[position], at)
+            {
+                value = Value::UNKNOWN;
+            }
+            let class = node.and_then(&mut class_for);
+            let (effects, outcome) = self.primitive_effects(value, at, false, class);
+            targets.extend(effects);
+            if index.numeric_conversion_abrupt(outcome, conversion) {
+                break;
+            }
+        }
+        targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
+        targets.dedup_by_key(|node| node.id());
+        targets
+    }
     fn primitive_targets(
         &self,
         receiver: Value,
@@ -5450,7 +5676,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         let direct = index.coercion_value_return(receiver);
         if matches!(
             direct,
-            CoercionReturn::Primitive(_) | CoercionReturn::Symbol
+            CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
         ) {
             // Symbol is a successful ToPrimitive result. The actual consumer
             // decides whether it accepts that primitive (e.g. ToPropertyKey)
@@ -5584,7 +5810,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             };
             if matches!(
                 returned,
-                CoercionReturn::Primitive(_) | CoercionReturn::Symbol | CoercionReturn::Abrupt
+                CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_) | CoercionReturn::Abrupt
             ) {
                 outcome = if prior_can_succeed || !exotic_absent {
                     CoercionReturn::Unknown
@@ -5792,6 +6018,16 @@ impl<'a, 'v> Index<'a, 'v> {
                 value = initializer;
                 continue;
             }
+            if matches!(
+                self.values[value].kind,
+                Kind::Symbol(_) | Kind::UniqueSymbol(_)
+            ) && record.node.kind() == "call_expression"
+                && matches!(self.child_value(record.node, "function").kind, Kind::Builtin(api) if api.qualified_name() == "Symbol")
+            {
+                // A proved intrinsic Symbol creation establishes a Symbol on
+                // its normal path; reuse actual initialization ordering.
+                return self.return_initializer_ready(value, callback, at);
+            }
             if record.node.kind() == "template_string" && self.string_key(record.node).is_some() {
                 return self.return_initializer_ready(value, callback, at);
             }
@@ -5855,6 +6091,11 @@ impl<'a, 'v> Index<'a, 'v> {
                     {
                         CoercionReturn::Primitive(None)
                     }
+                    CoercionReturn::Symbol(_)
+                        if !self.constant_return_ready(*value, declaration.start_byte(), at) =>
+                    {
+                        CoercionReturn::Symbol(None)
+                    }
                     _ => returned,
                 }
             }
@@ -5864,11 +6105,18 @@ impl<'a, 'v> Index<'a, 'v> {
     /// A bounded literal/constant proof in the existing source value authority;
     /// this does not evaluate arithmetic or classify opaque Number producers.
     fn number_nonfinite(&self, value: Value) -> Option<bool> {
-        if numeric_global(value).is_some() {
-            return Some(true);
+        self.number_value(value).map(|number| !number.is_finite())
+    }
+    fn number_value(&self, value: Value) -> Option<f64> {
+        if let Some(global) = numeric_global(value) {
+            return Some(if global == "NaN" {
+                f64::NAN
+            } else {
+                f64::INFINITY
+            });
         }
-        if matches!(value.kind, Kind::Unsigned(_)) {
-            return Some(false);
+        if let Kind::Unsigned(number) = value.kind {
+            return Some(number as f64);
         }
         let Root::Node(id) = value.root? else {
             return None;
@@ -5882,13 +6130,12 @@ impl<'a, 'v> Index<'a, 'v> {
             return None;
         }
         // The existing exact integer-key proof covers common integral values.
-        if self
+        if let Some(number) = self
             .expression_key(node)
             .as_ref()
             .and_then(canonical_index_key)
-            .is_some()
         {
-            return Some(false);
+            return Some(number as f64);
         }
         // CST-valid decimal literals have the same finite/overflow boundary as
         // binary64 parsing. Radix spellings and unsupported syntax stay Unknown.
@@ -5902,17 +6149,364 @@ impl<'a, 'v> Index<'a, 'v> {
         } else {
             Cow::Borrowed(literal)
         };
-        decimal
-            .parse::<f64>()
-            .ok()
-            .map(|number| !number.is_finite())
+        decimal.parse::<f64>().ok()
+    }
+    fn numeric_conversion_abrupt(
+        &self,
+        outcome: CoercionReturn,
+        conversion: NumericConversion,
+    ) -> bool {
+        match outcome {
+            CoercionReturn::Abrupt | CoercionReturn::Symbol(Some(_)) => true,
+            CoercionReturn::Primitive(Some(value)) => match conversion {
+                NumericConversion::BigInt => {
+                    value.kind.is_nullish()
+                        || matches!(
+                            value.kind,
+                            Kind::Unsigned(_) | Kind::Instance(Proto::Number)
+                        )
+                }
+                NumericConversion::EitherNumeric => false,
+                NumericConversion::Number | NumericConversion::Index => {
+                    if value.kind == Kind::Instance(Proto::BigInt) {
+                        return true;
+                    }
+                    matches!(conversion, NumericConversion::Index)
+                        && self.number_value(value).is_some_and(|number| {
+                            !number.is_nan()
+                                && !(0.0..=9_007_199_254_740_991.0).contains(&number.trunc())
+                        })
+                }
+            },
+            _ => false,
+        }
+    }
+    /// Read an actual construction operand through the existing lexical and
+    /// initializer-order authority. Unavailable captured lifetimes stay unknown;
+    /// straight-line var-before-initializer is undefined, whereas lexical TDZ
+    /// throws. Repeated regions can retain a prior iteration's var value.
+    fn construction_operand(&self, node: Node<'_>, mut at: usize) -> Result<Value, ()> {
+        #[derive(Clone, Copy)]
+        enum MemberContinuation {
+            Call(usize),
+            Receiver(usize),
+            Key { member: usize, receiver: Value },
+        }
+        let Some(mut id) = self.node_id(crate::ecmascript_receivers::unparen(node)) else {
+            return Ok(Value::UNKNOWN);
+        };
+        // Project only existing canonical metadata after acquiring its receiver.
+        // A source descriptor/getter is not a constant builtin fallback.
+        let property = |receiver: Value, key: &Key<'a>, member| {
+            if !matches!(
+                receiver.kind,
+                Kind::Builtin(_) | Kind::Namespace(_) | Kind::Prototype(_)
+            ) || !matches!(
+                self.property(receiver, key, member, false),
+                PropertyLookup::Fallback(_)
+            ) {
+                return Value::UNKNOWN;
+            }
+            let value = self.lookup(receiver, key, false, member);
+            if matches!(
+                value.kind,
+                Kind::Builtin(_)
+                    | Kind::Namespace(_)
+                    | Kind::Prototype(_)
+                    | Kind::Symbol(_)
+                    | Kind::UniqueSymbol(_)
+            ) || numeric_global(value).is_some()
+            {
+                value
+            } else {
+                Value::UNKNOWN
+            }
+        };
+        let mut pending = Vec::new();
+        let mut acquired = None;
+        let mut remaining = 32usize;
+        loop {
+            // Every continuation was introduced by a budgeted member visit;
+            // unwinding cannot add an unbounded recursive/property traversal.
+            if let Some(value) = acquired.take() {
+                let Some(continuation) = pending.pop() else {
+                    return Ok(value);
+                };
+                match continuation {
+                    MemberContinuation::Call(call) => {
+                        // A proven Object.create call creates an ordinary object
+                        // on every normal path, never the prototype's brand.
+                        // Retain only that existing call-rooted result; opaque
+                        // delegates must not expose eventual aliased receivers.
+                        let result = self.values[call];
+                        let ordinary_object = matches!(value.kind, Kind::Builtin(api) if api.qualified_name() == "Object.create")
+                            && result.root == Some(Root::Node(call));
+                        let symbol = matches!(value.kind, Kind::Builtin(api) if api.qualified_name() == "Symbol")
+                            && matches!(result.kind, Kind::Symbol(_) | Kind::UniqueSymbol(_));
+                        acquired = Some(if ordinary_object || symbol {
+                            result
+                        } else {
+                            Value::UNKNOWN
+                        });
+                    }
+                    MemberContinuation::Receiver(member) => {
+                        if value.kind.is_nullish() {
+                            return Err(());
+                        }
+                        let node = self.nodes[member].node;
+                        if node.kind() == "subscript_expression" {
+                            let Some(key) = node
+                                .child_by_field_name("index")
+                                .and_then(|key| self.node_id(key))
+                            else {
+                                return Ok(Value::UNKNOWN);
+                            };
+                            pending.push(MemberContinuation::Key {
+                                member,
+                                receiver: value,
+                            });
+                            id = key;
+                            at = member;
+                        } else {
+                            let Some(key) = self.member_key(node) else {
+                                return Ok(Value::UNKNOWN);
+                            };
+                            acquired = Some(property(value, &key, member));
+                        }
+                    }
+                    MemberContinuation::Key { member, receiver } => {
+                        // Reuse the immutable primitive/key proof, never a new
+                        // ToPropertyKey interpreter for opaque object results.
+                        let key = match value.kind {
+                            Kind::Symbol(symbol) => Some(Key::Symbol(symbol)),
+                            Kind::UniqueSymbol(symbol) => Some(Key::UniqueSymbol(symbol)),
+                            _ => match value.root {
+                                Some(Root::Node(producer))
+                                    if matches!(
+                                        self.nodes[producer].node.kind(),
+                                        "string" | "template_string" | "number"
+                                    ) =>
+                                {
+                                    self.expression_key(self.nodes[producer].node)
+                                }
+                                _ => None,
+                            },
+                        };
+                        let Some(key) = key else {
+                            return Ok(Value::UNKNOWN);
+                        };
+                        acquired = Some(property(receiver, &key, member));
+                    }
+                }
+                continue;
+            }
+            if remaining == 0 {
+                return Ok(Value::UNKNOWN);
+            }
+            remaining -= 1;
+            let node = self.nodes[id].node;
+            let unwrapped = crate::ecmascript_receivers::unparen(node);
+            if unwrapped.id() != node.id() {
+                let Some(inner) = self.node_id(unwrapped) else {
+                    return Ok(Value::UNKNOWN);
+                };
+                id = inner;
+                continue;
+            }
+            if matches!(node.kind(), "member_expression" | "subscript_expression") {
+                let Some(receiver) = node
+                    .child_by_field_name("object")
+                    .and_then(|receiver| self.node_id(receiver))
+                else {
+                    return Ok(Value::UNKNOWN);
+                };
+                pending.push(MemberContinuation::Receiver(id));
+                at = id;
+                id = receiver;
+                continue;
+            }
+            if node.kind() == "call_expression" {
+                let Some(callee) = node
+                    .child_by_field_name("function")
+                    .and_then(|callee| self.node_id(callee))
+                else {
+                    return Ok(Value::UNKNOWN);
+                };
+                pending.push(MemberContinuation::Call(id));
+                at = id;
+                id = callee;
+                continue;
+            }
+            if !matches!(node.kind(), "identifier" | "undefined") {
+                acquired = Some(self.values[id]);
+                continue;
+            }
+            let Some(binding) = self
+                .visibility
+                .binding_at(text(node, self.source), node.start_byte())
+            else {
+                acquired = Some(self.values[id]);
+                continue;
+            };
+            if self.nodes[id]
+                .dynamic_scope
+                .is_some_and(|start| binding.visibility.0 < start)
+                || binding
+                    .identifier
+                    .is_some_and(|identifier| self.changed_bindings.contains(&identifier))
+            {
+                return Ok(Value::UNKNOWN);
+            }
+            let Some(initializer) = binding
+                .identifier
+                .and_then(|identifier| self.initializers.get(&identifier))
+                .copied()
+            else {
+                acquired = Some(self.values[id]);
+                continue;
+            };
+            if self.return_initializer_ready(initializer, None, at) {
+                id = initializer;
+                at = initializer;
+                continue;
+            }
+            let value = &self.nodes[initializer];
+            if value.execution_owner != self.nodes[at].execution_owner {
+                return Ok(Value::UNKNOWN);
+            }
+            let declaration = value
+                .node
+                .parent()
+                .filter(|declarator| declarator.kind() == "variable_declarator")
+                .and_then(|declarator| declarator.parent());
+            acquired = Some(match declaration.map(|declaration| declaration.kind()) {
+                Some("variable_declaration") if !self.nodes[at].repeated => {
+                    Value::node(Kind::Undefined, id)
+                }
+                Some("variable_declaration") => Value::UNKNOWN,
+                Some("lexical_declaration") => return Err(()),
+                _ => Value::UNKNOWN,
+            });
+        }
+    }
+    /// Recognize actual canonical native constructions, not Object.create's
+    /// prototype approximation or a nominal source annotation. Err is a proven
+    /// abrupt construction; Ok(None) preserves an opaque possible constructor.
+    fn native_constructor(&self, value: Value) -> Result<Option<(Proto, usize)>, ()> {
+        let Some(Root::Node(id)) = value.root else {
+            return Ok(None);
+        };
+        let node = self.nodes[id].node;
+        if node.kind() != "new_expression" {
+            return Ok(None);
+        }
+        let Some(constructor_node) = node.child_by_field_name("constructor") else {
+            return Ok(None);
+        };
+        let callee = self.construction_operand(constructor_node, id)?;
+        if matches!(
+            self.coercion_value_return(callee),
+            CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
+        ) {
+            return Err(());
+        }
+        // Argument evaluation precedes construction/brand publication. Retain
+        // known TDZ failures without guessing effects through spread expansion.
+        for &argument in self.arguments.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
+            if self.nodes[argument].node.kind() == "spread_element" {
+                break;
+            }
+            self.construction_operand(self.nodes[argument].node, id)?;
+        }
+        let Kind::Builtin(api) = callee.kind else {
+            return Ok(None);
+        };
+        Ok(prototype(api.qualified_name()).map(|brand| (brand, id)))
+    }
+    fn internal_brand(&self, value: Value, expected: Proto) -> Option<bool> {
+        match self.native_constructor(value) {
+            Ok(Some((brand, _))) => return Some(brand == expected),
+            Err(()) => return Some(false),
+            Ok(None) => {}
+        }
+        if matches!(
+            self.coercion_value_return(value),
+            CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
+        ) || matches!(
+            value.kind,
+            Kind::Proxy
+                | Kind::Prototype(_)
+                | Kind::Namespace(_)
+                | Kind::Builtin(_)
+                | Kind::Function(_)
+        ) {
+            return Some(false);
+        }
+        if let Some(Root::Node(id)) = value.root {
+            let node = self.nodes[id].node;
+            if matches!(node.kind(), "object" | "array") {
+                return Some(false);
+            }
+            if node.kind() == "call_expression"
+                && matches!(self.child_value(node, "function").kind, Kind::Builtin(api) if api.qualified_name() == "Object.create")
+            {
+                return Some(false);
+            }
+        }
+        None
+    }
+    /// None is an unknown brand; Some(None) is a proven invalid waitable type;
+    /// the inner bool selects BigInt64 versus Int32 value conversion.
+    fn waitable_array(&self, value: Value) -> Option<Option<bool>> {
+        match self.native_constructor(value) {
+            Ok(Some((brand, _))) => {
+                return Some(match brand {
+                    Proto::TypedArray(Some("Int32Array")) => Some(false),
+                    Proto::TypedArray(Some("BigInt64Array")) => Some(true),
+                    _ => None,
+                });
+            }
+            Err(()) => return Some(None),
+            Ok(None) => {}
+        }
+        (self.internal_brand(value, Proto::TypedArray(None)) == Some(false)).then_some(None)
+    }
+    fn typed_array_shared(&self, value: Value) -> Option<bool> {
+        let (Proto::TypedArray(_), id) = self.native_constructor(value).ok()?? else {
+            return None;
+        };
+        let args = self.arguments.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        let Some(&first) = args.first() else {
+            return Some(false);
+        };
+        if self.nodes[first].node.kind() == "spread_element" {
+            return None;
+        }
+        let input = self.construction_operand(self.nodes[first].node, id).ok()?;
+        match self.native_constructor(input) {
+            Ok(Some((brand, _))) => {
+                return match brand {
+                    Proto::SharedArrayBuffer => Some(true),
+                    Proto::ArrayBuffer | Proto::TypedArray(_) => Some(false),
+                    _ => None,
+                };
+            }
+            Err(()) => return Some(false),
+            Ok(None) => {}
+        }
+        if self.internal_brand(input, Proto::ArrayBuffer) == Some(false)
+            && self.internal_brand(input, Proto::SharedArrayBuffer) == Some(false)
+        {
+            return Some(false);
+        }
+        None
     }
     fn coercion_value_return(&self, value: Value) -> CoercionReturn {
         if matches!(value.kind, Kind::Unsigned(_)) || numeric_global(value).is_some() {
             return CoercionReturn::Primitive(Some(value));
         }
         if matches!(value.kind, Kind::Symbol(_) | Kind::UniqueSymbol(_)) {
-            return CoercionReturn::Symbol;
+            return CoercionReturn::Symbol(Some(value));
         }
         if value.kind.is_nullish() {
             return CoercionReturn::Primitive(Some(value));

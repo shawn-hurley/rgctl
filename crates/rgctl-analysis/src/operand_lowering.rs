@@ -347,6 +347,15 @@ pub(crate) fn lower_operand_roots(
         .map(|node| (node, None))
         .collect();
     while let Some((node, receiver)) = stack.pop() {
+        if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && rgctl_plugin_helpers::ecmascript_builtin_calls::erased_type(node)
+        {
+            // Type queries may contain call-shaped import syntax. They have no
+            // runtime invocation, literal value, or mutation to lower.
+            continue;
+        }
         lowerer.ecma_static_receiver = receiver;
         if matches!(
             language,
@@ -665,6 +674,11 @@ pub(crate) fn lower_operand_roots(
             lowerer.return_site(tail, true)?;
         }
     }
+    lowerer
+        .facts
+        .primitive_string_literals
+        .sort_unstable_by_key(|id| id.0);
+    lowerer.facts.primitive_string_literals.dedup();
     Ok(lowerer.facts)
 }
 
@@ -1997,6 +2011,16 @@ impl<'a> Lowerer<'a> {
             kind: expression_kind,
             inputs,
         };
+        if matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && kind == "string"
+            && expression_kind == ExpressionKind::Literal
+            && !node.has_error()
+            && !node.is_missing()
+        {
+            self.facts.primitive_string_literals.push(id);
+        }
         if expression_kind == ExpressionKind::Collection
             && native_dense_array(node, self.facts.language)
         {

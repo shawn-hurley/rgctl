@@ -289,7 +289,19 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                         call,
                         template,
                         self.facts
-                            .builtin_callback_targets(target, call, receiver, class),
+                            .builtin_callback_targets(target, call, receiver, class)
+                            .into_iter()
+                            .chain(self.facts.numeric_coercion_targets(
+                                target,
+                                call,
+                                Some(receiver),
+                                1,
+                                |operand| {
+                                    self.receivers.instance_class(operand, &self.facts).map(
+                                        |class| (class, self.receivers.instance_field_masks(class)),
+                                    )
+                                },
+                            )),
                         out,
                     );
                 }
@@ -375,7 +387,15 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                         .proxy_introspection_targets(api, call, class, descriptor_class),
                 )
                 .chain(self.facts.object_enumeration_targets(api, call))
-                .chain(self.facts.sync_iterator_targets(api, call)),
+                .chain(self.facts.sync_iterator_targets(api, call))
+                .chain(
+                    self.facts
+                        .numeric_coercion_targets(api, call, None, 0, |operand| {
+                            self.receivers
+                                .instance_class(operand, &self.facts)
+                                .map(|class| (class, self.receivers.instance_field_masks(class)))
+                        }),
+                ),
             out,
         );
     }
