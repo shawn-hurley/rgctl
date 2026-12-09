@@ -23,6 +23,9 @@ mod formal_entry_tests;
 #[path = "local_operand_capture.rs"]
 mod local_operand_capture;
 
+#[path = "cfg_ecmascript.rs"]
+mod ecmascript;
+
 /// Maximum AST recursion depth for CFG expression walks (matches C++ extraction cap).
 const AST_WALK_MAX_DEPTH: usize = 2048;
 
@@ -357,6 +360,10 @@ pub struct ParsedSourceFile {
     locations_by_name: HashMap<String, Vec<FunctionLocation>>,
     /// The exact native adapter selected by the caller's existing registry.
     semantics: Option<&'static rgctl_plugin_api::LanguageSemantics>,
+    /// Owned projection shared by all procedures of this immutable parsed revision.
+    standard_values: std::sync::OnceLock<
+        HashMap<crate::operands::OperandSpan, rgctl_plugin_api::StandardCallable>,
+    >,
 }
 
 impl ParsedSourceFile {
@@ -368,6 +375,7 @@ impl ParsedSourceFile {
             locations: index.by_name_first,
             locations_by_name: index.by_name,
             semantics: None,
+            standard_values: std::sync::OnceLock::new(),
         })
     }
 
@@ -387,6 +395,12 @@ impl ParsedSourceFile {
         mut self,
         semantics: &'static rgctl_plugin_api::LanguageSemantics,
     ) -> Self {
+        if !self
+            .semantics
+            .is_some_and(|current| std::ptr::eq(current, semantics))
+        {
+            self.standard_values = std::sync::OnceLock::new();
+        }
         self.semantics = Some(semantics);
         self
     }
@@ -396,6 +410,53 @@ impl ParsedSourceFile {
         self.semantics
     }
 
+    fn native_values(
+        &self,
+        language: &str,
+        source: &[u8],
+        mut cfg: ControlFlowGraph,
+    ) -> ControlFlowGraph {
+        let canonical =
+            crate::language_profile::canonical_language_id(language).unwrap_or(language);
+        let Some(semantics) = self.semantics.filter(|semantics| {
+            semantics.id == canonical && matches!(canonical, "javascript" | "typescript")
+        }) else {
+            return cfg;
+        };
+        let values = self.standard_values.get_or_init(|| {
+            rgctl_plugin_helpers::ecmascript_builtin_calls::standard_callable_value_spans(
+                self.tree.root_node(),
+                source,
+                semantics,
+            )
+            .into_iter()
+            .map(|value| {
+                (
+                    crate::operands::OperandSpan {
+                        start: value.start,
+                        end: value.end,
+                    },
+                    value.callable,
+                )
+            })
+            .collect()
+        });
+        cfg.operands.standard_callable_values.clear();
+        for (index, expression) in cfg.operands.expressions.iter().enumerate() {
+            if let Some(callable) = expression.span.and_then(|span| values.get(&span)).copied()
+                && let Ok(index) = u32::try_from(index)
+            {
+                cfg.operands.standard_callable_values.push(
+                    crate::operands::StandardCallableValueFact {
+                        expression: crate::operands::ExpressionId(index),
+                        callable,
+                    },
+                );
+            }
+        }
+        cfg
+    }
+
     /// Lower module/package initialization using this cached native tree.
     /// Callable/class bodies remain separate procedures and are not executed here.
     pub fn build_module_cfg(&self, language: &str, source: &[u8]) -> Result<ControlFlowGraph> {
@@ -403,13 +464,14 @@ impl ParsedSourceFile {
         let mut cfg = ControlFlowGraph::new();
         cfg.operands = crate::operands::lower_function_operands(language, root, root, source)?;
         let mut builder = CfgBuilder::new(&mut cfg, language);
+        builder.source_root = Some(root);
         builder.module_mode = true;
         builder.visit_block(root, source)?;
         if builder.cfg.exits.is_empty() {
             builder.cfg.exits.push(builder.current_block);
         }
         builder.cfg.prune_unreachable_blocks();
-        Ok(cfg)
+        Ok(self.native_values(language, source, cfg))
     }
 
     /// Borrow the cached tree-sitter [`Tree`].
@@ -443,9 +505,17 @@ impl ParsedSourceFile {
             && let Some(func_node) =
                 seek_function_node(&self.tree, language, loc.start_byte, loc.end_byte)?
         {
-            return build_cfg_from_function_node(language, func_node, source, function_name);
+            return Ok(self.native_values(
+                language,
+                source,
+                build_cfg_from_function_node(language, func_node, source, function_name)?,
+            ));
         }
-        build_cfg_for_function_in_tree(language, &self.tree, source, function_name)
+        Ok(self.native_values(
+            language,
+            source,
+            build_cfg_for_function_in_tree(language, &self.tree, source, function_name)?,
+        ))
     }
 
     /// Build CFG for an overloaded / spanned function using `(start_line, end_line, name)`.
@@ -460,7 +530,11 @@ impl ParsedSourceFile {
         end_line: usize,
     ) -> Result<ControlFlowGraph> {
         if let Some(func_node) = self.function_node_for_span(function_name, start_line, end_line) {
-            return build_cfg_from_function_node(language, func_node, source, function_name);
+            return Ok(self.native_values(
+                language,
+                source,
+                build_cfg_from_function_node(language, func_node, source, function_name)?,
+            ));
         }
         self.build_cfg(language, source, function_name)
     }
@@ -566,7 +640,11 @@ impl ParsedSourceFile {
                     "function '{function_name}' not found at byte range {start_byte}..{end_byte}"
                 ))
             })?;
-        build_cfg_from_function_node(language, func_node, source, function_name)
+        Ok(self.native_values(
+            language,
+            source,
+            build_cfg_from_function_node(language, func_node, source, function_name)?,
+        ))
     }
 }
 
@@ -811,17 +889,10 @@ fn ecma_constructor_owner<'source>(
     source: &'source [u8],
     language: &str,
 ) -> Option<&'source str> {
-    if !matches!(language, "javascript" | "js" | "typescript" | "ts")
-        || node.kind() != "method_definition"
-        || node.child_by_field_name("name")?.utf8_text(source).ok()? != "constructor"
-    {
+    if !matches!(language, "javascript" | "js" | "typescript" | "ts") {
         return None;
     }
-    let body = node.parent()?;
-    if body.kind() != "class_body" {
-        return None;
-    }
-    body.parent()?
+    crate::operands::ecma_constructor_class(node, source)?
         .child_by_field_name("name")?
         .utf8_text(source)
         .ok()
@@ -1113,7 +1184,10 @@ fn build_cfg_from_function_node_inner(
         cfg.operands = crate::operands::lower_function_operands(language, func_node, body, source)?;
     }
     let mut builder = CfgBuilder::new(&mut cfg, language);
-    builder.seed_formal_definitions(func_node.start_position().row + 1)?;
+    builder.source_root = Some(func_node);
+    if !builder.prepare_ecma_constructor(func_node, source)? {
+        builder.seed_formal_definitions(func_node.start_position().row + 1)?;
+    }
     builder.build_function(func_node, source)?;
     Ok(cfg)
 }
@@ -1165,8 +1239,17 @@ struct CfgBuilder<'a> {
     block_scope_entered: bool,
     /// Query-free native source/CFG links reused throughout one function build.
     operand_anchors: local_operand_capture::OperandAnchors,
+    ecma_evaluated: HashSet<usize>,
+    ecma_replay: bool,
+    ecma_expression_depth: usize,
+    source_root: Option<Node<'a>>,
+    ecma_finalizers: Vec<ecmascript::FinallyFrame<'a>>,
+    ecma_thrown: HashMap<BlockId, Vec<crate::operands::ExpressionId>>,
+    ecma_constructor: Option<Node<'a>>,
+    ecma_derived_constructor: bool,
 }
 
+#[derive(Clone)]
 struct BreakableContext {
     /// Block after the loop/switch/select.
     exit: BlockId,
@@ -1212,6 +1295,14 @@ impl<'a> CfgBuilder<'a> {
             next_shadow_id: 1,
             block_scope_entered: false,
             operand_anchors,
+            ecma_evaluated: HashSet::new(),
+            ecma_replay: false,
+            ecma_expression_depth: 0,
+            source_root: None,
+            ecma_finalizers: Vec::new(),
+            ecma_thrown: HashMap::new(),
+            ecma_constructor: None,
+            ecma_derived_constructor: false,
         }
     }
 
@@ -1294,23 +1385,34 @@ impl<'a> CfgBuilder<'a> {
 
     /// Formal values exist on entry, before any body definition can shadow them.
     /// The typed ID bridges the operand/binding API to ordinary CFG/PDG analysis.
+    fn seed_formal_definition(&mut self, index: usize, line: usize) -> Result<()> {
+        let formal = &self.cfg.operands.formals[index];
+        let Some(name) = self.cfg.operands.operand_name(formal.name) else {
+            return Ok(());
+        };
+        let name = name.to_owned();
+        let value = if self.ecma_derived_constructor
+            && formal.kind == crate::operands::FormalKind::Receiver
+        {
+            None
+        } else {
+            Some(formal.value)
+        };
+        let scoped = self.bind_local(&name);
+        self.capture_formal_cell(&scoped, value)?;
+        self.add_statement_to_current(Statement {
+            kind: StatementKind::Parameter(crate::operands::FormalId(index as u32)),
+            line,
+            text: name,
+            defined_vars: smallvec::smallvec![DefVar::Local(scoped)],
+            used_vars: SmallVec::new(),
+        });
+        Ok(())
+    }
+
     fn seed_formal_definitions(&mut self, line: usize) -> Result<()> {
         for index in 0..self.cfg.operands.formals.len() {
-            let formal = &self.cfg.operands.formals[index];
-            let Some(name) = self.cfg.operands.operand_name(formal.name) else {
-                continue;
-            };
-            let name = name.to_owned();
-            let value = formal.value;
-            let scoped = self.bind_local(&name);
-            self.capture_formal_write(&scoped, value)?;
-            self.add_statement_to_current(Statement {
-                kind: StatementKind::Parameter(crate::operands::FormalId(index as u32)),
-                line,
-                text: name,
-                defined_vars: smallvec::smallvec![DefVar::Local(scoped)],
-                used_vars: SmallVec::new(),
-            });
+            self.seed_formal_definition(index, line)?;
         }
         Ok(())
     }
@@ -1373,7 +1475,11 @@ impl<'a> CfgBuilder<'a> {
     fn add_statement(&mut self, node: Node, source: &[u8], kind: StatementKind) -> Result<()> {
         let line = node.start_position().row + 1;
         let text = node.utf8_text(source)?.trim().to_string();
-        let (mut defined_vars, mut used_vars) = extract_def_use(node, source);
+        let (mut defined_vars, mut used_vars) = if self.ecma() {
+            crate::def_use::extract_def_use_excluding(node, source, &self.ecma_evaluated)
+        } else {
+            extract_def_use(node, source)
+        };
         defined_vars.sort();
         used_vars.sort();
         self.capture_local_reads(node, &used_vars)?;
@@ -1396,6 +1502,9 @@ impl<'a> CfgBuilder<'a> {
             used_vars,
         };
         self.add_statement_to_current(stmt);
+        if self.ecma() {
+            self.ecma_evaluated.insert(node.id());
+        }
         Ok(())
     }
 
@@ -1472,6 +1581,14 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_statement(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        if self.ecma()
+            && matches!(
+                node.kind(),
+                "class" | "class_declaration" | "abstract_class_declaration"
+            )
+        {
+            return self.visit_ecma_class_evaluation(node, source);
+        }
         if self.module_mode
             && (crate::language_profile::function_kinds_for(self.language)?.contains(&node.kind())
                 || matches!(
@@ -1977,6 +2094,9 @@ impl<'a> CfgBuilder<'a> {
         } else {
             node.named_child(0).unwrap_or(node)
         };
+        if self.ecma() && self.visit_ecma_expression(inner, source)? {
+            return Ok(());
+        }
         match inner.kind() {
             "if_statement"
             | "if_expression"
@@ -2075,6 +2195,21 @@ impl<'a> CfgBuilder<'a> {
             {
                 continue;
             }
+            if self.ecma()
+                && matches!(
+                    node.kind(),
+                    "class" | "class_declaration" | "abstract_class_declaration"
+                )
+            {
+                self.visit_ecma_class_evaluation(node, source)?;
+                continue;
+            }
+            if self.ecma() && function_kinds_for(self.language)?.contains(&node.kind()) {
+                continue;
+            }
+            if self.ecma() && self.visit_ecma_expression(node, source)? {
+                continue;
+            }
             match node.kind() {
                 "try_expression" => self.visit_try_expression(node, source)?,
                 "await_expression" => self.visit_await_expression(node, source)?,
@@ -2121,12 +2256,14 @@ impl<'a> CfgBuilder<'a> {
                         self.unwind_defers_to_exit(CfgEdgeType::Exception);
                         continue;
                     }
+                    let start = stack.len();
                     let mut cursor = node.walk();
                     for child in node.children(&mut cursor) {
                         if child.is_named() {
                             stack.push((child, depth + 1));
                         }
                     }
+                    stack[start..].reverse();
                 }
             }
             if !self.flow_active {
@@ -2298,7 +2435,9 @@ impl<'a> CfgBuilder<'a> {
         self.flow_active = true;
         self.current_block = err_block;
         self.unwind_finallies(source)?;
-        self.unwind_defers_to_exit(CfgEdgeType::Return);
+        if self.flow_active {
+            self.unwind_defers_to_exit(CfgEdgeType::Return);
+        }
         // Success path continues.
         self.flow_active = true;
         self.current_block = ok_block;
@@ -2388,7 +2527,9 @@ impl<'a> CfgBuilder<'a> {
         if text.contains("break") {
             self.add_statement(node, source, StatementKind::Jump)?;
             self.unwind_finallies(source)?;
-            self.unwind_defers_to_exit(CfgEdgeType::Return);
+            if self.flow_active {
+                self.unwind_defers_to_exit(CfgEdgeType::Return);
+            }
             return Ok(());
         }
         self.add_statement(node, source, StatementKind::Branch)?;
@@ -3391,6 +3532,22 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_for(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        let lexical = matches!(self.language, "javascript" | "typescript")
+            && node
+                .child_by_field_name("initializer")
+                .or_else(|| node.child_by_field_name("init"))
+                .is_some_and(|initializer| initializer.kind() == "lexical_declaration");
+        if lexical {
+            self.push_scope_frame();
+        }
+        let result = self.visit_for_scoped(node, source);
+        if lexical {
+            self.pop_scope_frame();
+        }
+        result
+    }
+
+    fn visit_for_scoped(&mut self, node: Node, source: &[u8]) -> Result<()> {
         self.capture_embedded_loop_label(node, source);
 
         // C# foreach / C++ range-for
@@ -3510,7 +3667,10 @@ impl<'a> CfgBuilder<'a> {
         } else {
             let mut c = node.walk();
             for (idx, child) in node.children(&mut c).enumerate() {
-                if node.field_name_for_child(idx as u32) == Some("update") {
+                if matches!(
+                    node.field_name_for_child(idx as u32),
+                    Some("update" | "increment")
+                ) {
                     update_nodes.push(child);
                 }
             }
@@ -3849,7 +4009,9 @@ impl<'a> CfgBuilder<'a> {
                 used_vars: SmallVec::new(),
             });
             self.unwind_finallies(source)?;
-            self.unwind_defers_to_exit(CfgEdgeType::Return);
+            if self.flow_active {
+                self.unwind_defers_to_exit(CfgEdgeType::Return);
+            }
             return Ok(());
         }
 
@@ -3877,7 +4039,9 @@ impl<'a> CfgBuilder<'a> {
                 used_vars: SmallVec::new(),
             });
             self.unwind_finallies(source)?;
-            self.unwind_defers_to_exit(CfgEdgeType::Return);
+            if self.flow_active {
+                self.unwind_defers_to_exit(CfgEdgeType::Return);
+            }
             return Ok(());
         }
 
@@ -3900,7 +4064,9 @@ impl<'a> CfgBuilder<'a> {
 
         self.add_statement(node, source, StatementKind::Return)?;
         self.unwind_finallies(source)?;
-        self.unwind_defers_to_exit(CfgEdgeType::Return);
+        if self.flow_active {
+            self.unwind_defers_to_exit(CfgEdgeType::Return);
+        }
         Ok(())
     }
 
@@ -3909,6 +4075,36 @@ impl<'a> CfgBuilder<'a> {
         // Inside try: route to catch entries (finally runs when leaving via catch/completion).
         if let Some(handlers) = self.try_catch_stack.last() {
             let handlers = handlers.clone();
+            let thrown = if self.ecma() {
+                node.named_child(0).and_then(|value| {
+                    self.operand_anchors
+                        .values
+                        .get(&(value.start_byte() as u32, value.end_byte() as u32))
+                        .copied()
+                })
+            } else {
+                None
+            };
+            if self.ecma() {
+                let catch_depth = self.try_catch_stack.len();
+                let keep = self
+                    .ecma_finalizers
+                    .iter()
+                    .take_while(|frame| frame.catch_depth < catch_depth)
+                    .count();
+                self.unwind_ecma_finalizers(source, keep)?;
+                if !self.flow_active {
+                    return Ok(());
+                }
+            }
+            if let Some(expression) = thrown {
+                for &handler in &handlers {
+                    self.ecma_thrown
+                        .entry(handler)
+                        .or_default()
+                        .push(expression);
+                }
+            }
             for h in handlers {
                 self.cfg
                     .add_edge(self.current_block, h, CfgEdgeType::Exception);
@@ -3918,12 +4114,17 @@ impl<'a> CfgBuilder<'a> {
             return Ok(());
         }
         self.unwind_finallies(source)?;
-        self.unwind_defers_to_exit(CfgEdgeType::Exception);
+        if self.flow_active {
+            self.unwind_defers_to_exit(CfgEdgeType::Exception);
+        }
         Ok(())
     }
 
     /// Emit enclosing `finally` bodies (outermost last) before a terminal exit.
     fn unwind_finallies(&mut self, _source: &[u8]) -> Result<()> {
+        if self.ecma() {
+            return self.unwind_ecma_finalizers(_source, 0);
+        }
         let frames: Vec<Vec<DeferredCall>> = self.finally_stack.iter().rev().cloned().collect();
         for stmts in frames {
             for d in stmts {
@@ -4223,7 +4424,7 @@ impl<'a> CfgBuilder<'a> {
     fn jump_label_of(node: Node, source: &[u8]) -> Option<String> {
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            if ch.kind() == "label_name" || ch.kind() == "label" {
+            if matches!(ch.kind(), "label_name" | "label" | "statement_identifier") {
                 return ch
                     .utf8_text(source)
                     .ok()
@@ -4232,7 +4433,10 @@ impl<'a> CfgBuilder<'a> {
         }
         // `break Outer` — named child may be the label
         if let Some(n) = node.named_child(0)
-            && (n.kind() == "label_name" || n.kind() == "label" || n.kind() == "identifier")
+            && matches!(
+                n.kind(),
+                "label_name" | "label" | "identifier" | "statement_identifier"
+            )
         {
             return n
                 .utf8_text(source)
@@ -4273,6 +4477,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_break(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        if self.ecma() {
+            return self.ecma_jump(node, source, false);
+        }
         self.add_statement(node, source, StatementKind::Jump)?;
         let label = Self::jump_label_of(node, source);
         if let Some(ctx) = self.find_breakable(label.as_deref()) {
@@ -4286,6 +4493,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_continue(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        if self.ecma() {
+            return self.ecma_jump(node, source, true);
+        }
         self.add_statement(node, source, StatementKind::Jump)?;
         let label = Self::jump_label_of(node, source);
         if let Some(ctx) = self.find_breakable(label.as_deref())
@@ -4578,6 +4788,10 @@ impl<'a> CfgBuilder<'a> {
             return Ok(());
         }
 
+        if self.ecma() && null_coalesce_operator(cond, source) {
+            self.visit_ecma_expression(cond, source)?;
+        }
+
         // Conditions are value uses (and may contain assignments), not just
         // control-flow labels. Reuse ordinary lowering to preserve lexical
         // scope and def/use facts for the PDG.
@@ -4739,6 +4953,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_switch(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        if self.ecma() {
+            return self.visit_ecma_switch(node, source);
+        }
         let scoped_alias = self.language == "go"
             && node.kind() == "type_switch_statement"
             && node.child_by_field_name("alias").is_some();
@@ -5334,6 +5551,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_try(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        if self.ecma() {
+            return self.visit_ecma_try(node, source);
+        }
         // Snapshot finally + resource closes before body so return/throw can unwind them.
         let mut finally_snapshot: Option<Vec<DeferredCall>> = None;
         let mut catch_nodes: Vec<Node> = Vec::new();

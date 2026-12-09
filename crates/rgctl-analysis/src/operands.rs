@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 #[path = "operand_lowering.rs"]
 mod lowering;
 pub(crate) use lowering::{
-    local_write_sources, lower_function_operands, lower_operand_roots, native_element_base,
+    ecma_class_evaluation_roots, ecma_class_heritage_expression, ecma_constructor_class,
+    ecma_instance_initializer_roots, local_write_sources, lower_function_operands,
+    lower_operand_roots, native_element_base,
 };
 
 #[cfg(test)]
@@ -334,6 +336,15 @@ pub struct ElementWriteFact {
     pub value: ExpressionId,
 }
 
+/// Source-proven canonical builtin function at one native runtime expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandardCallableValueFact {
+    /// Actual runtime expression in this procedure's pool.
+    pub expression: ExpressionId,
+    /// Canonical builtin function value established by source proof.
+    pub callable: rgctl_plugin_api::StandardCallable,
+}
+
 /// Pooled per-function native syntax facts, persisted with the CFG.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionOperands {
@@ -390,6 +401,16 @@ pub struct FunctionOperands {
     pub local_writes: Vec<LocalWriteFact>,
     /// Explicit unsupported/malformed forms.
     pub diagnostics: Vec<OperandDiagnostic>,
+    /// Native JS/TS dense array literals with ordered, non-spread inputs.
+    /// Collection kind and source inputs retain their ordinary representation.
+    #[serde(default)]
+    pub dense_array_literals: Vec<ExpressionId>,
+    /// Construction capability of a recognized ECMAScript source declaration.
+    #[serde(default)]
+    pub source_constructible: Option<bool>,
+    /// Sparse canonical builtin values, distinct from source invocations.
+    #[serde(default)]
+    pub standard_callable_values: Vec<StandardCallableValueFact>,
 }
 
 impl FunctionOperands {
@@ -403,6 +424,28 @@ impl FunctionOperands {
         let expr = |id: ExpressionId| (id.0 as usize) < self.expressions.len();
         let slot = |id: LocalSlotId| (id.0 as usize) < self.local_slots.len();
         let name = |id: OperandNameId| (id.0 as usize) < self.names.len();
+        let ecmascript = matches!(
+            self.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        );
+        if (self.source_constructible.is_some() || !self.standard_callable_values.is_empty())
+            && !ecmascript
+        {
+            return false;
+        }
+        if self.standard_callable_values.len() > self.expressions.len() {
+            return false;
+        }
+        let mut standard_values = crate::hash_maps::FxHashMap::default();
+        for fact in &self.standard_callable_values {
+            if !expr(fact.expression)
+                || standard_values
+                    .insert(fact.expression, fact.callable)
+                    .is_some_and(|prior| prior != fact.callable)
+            {
+                return false;
+            }
+        }
         self.expressions.iter().all(|e| {
             e.inputs.slice(&self.inputs).is_some()
                 && match e.kind {
@@ -415,7 +458,18 @@ impl FunctionOperands {
                     ExpressionKind::Conditional { condition } => expr(condition),
                     _ => true,
                 }
-        }) && (self.yields.is_empty() || self.generator)
+        }) && (self.dense_array_literals.is_empty()
+            || matches!(
+                self.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            ))
+            && self.dense_array_literals.len() <= self.expressions.len()
+            && self.dense_array_literals.iter().all(|id| {
+                self.expressions
+                    .get(id.0 as usize)
+                    .is_some_and(|e| e.kind == ExpressionKind::Collection && e.span.is_some())
+            })
+            && (self.yields.is_empty() || self.generator)
             && self.go_address_taken.iter().all(|&id| name(id))
             && self.go_ranges.iter().all(|&value| expr(value))
             && self.yields.iter().all(|&value| expr(value))

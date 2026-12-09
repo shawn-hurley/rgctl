@@ -1,6 +1,10 @@
 //! Language-aware value-call facts, fed by existing bounded plugin traversals.
 use crate::{Relation, RelationType, SourceLocation, Symbol, SymbolType, intern_language_cow};
-use std::{borrow::Cow, collections::HashMap, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use tree_sitter::Node;
 
 type Point = (usize, usize);
@@ -12,6 +16,14 @@ fn symbol_point(symbol: &Symbol) -> Point {
 }
 fn text<'s>(node: Node<'_>, source: &'s [u8]) -> &'s str {
     node.utf8_text(source).unwrap_or("")
+}
+
+type NameNormalizer = for<'n> fn(&'n str) -> Cow<'n, str>;
+
+fn normalize_name(normalizer: Option<NameNormalizer>, name: &str) -> Cow<'_, str> {
+    normalizer
+        .map(|normalize| normalize(name))
+        .unwrap_or(Cow::Borrowed(name))
 }
 
 #[repr(u8)]
@@ -67,9 +79,11 @@ struct Scope {
     start_point: Point,
     end_point: Point,
     captures: bool,
+    strict: bool,
 }
 #[derive(Clone, Copy)]
-struct Binding {
+struct Binding<'s> {
+    raw_name: &'s str,
     start: usize,
     end: usize,
     declaration: (Point, Point),
@@ -94,13 +108,13 @@ pub struct LexicalBinding<'s> {
     pub function_declaration: bool,
     pub function: Option<usize>,
 }
-struct Bindings {
-    values: Vec<Binding>,
+struct Bindings<'s> {
+    values: Vec<Binding<'s>>,
     maxima: Vec<usize>,
     leaves: usize,
 }
-impl Bindings {
-    fn new(mut values: Vec<Binding>) -> Self {
+impl<'s> Bindings<'s> {
+    fn new(mut values: Vec<Binding<'s>>) -> Self {
         values.sort_unstable_by_key(|b| (b.start, b.declaration.0));
         let leaves = values.len().next_power_of_two();
         let mut maxima = vec![0; leaves * 2];
@@ -116,7 +130,7 @@ impl Bindings {
             leaves,
         }
     }
-    fn at(&self, position: usize) -> Option<&Binding> {
+    fn at(&self, position: usize) -> Option<&Binding<'s>> {
         let limit = self.values.partition_point(|b| b.start <= position);
         self.rightmost(1, 0, self.leaves, limit, position)
             .map(|i| &self.values[i])
@@ -143,19 +157,24 @@ impl Bindings {
 }
 /// Indexed view of value-binding visibility for language-owned receiver policies.
 pub struct BindingVisibility<'s> {
-    bindings: HashMap<&'s str, Bindings>,
+    name_normalizer: Option<NameNormalizer>,
+    bindings: HashMap<Cow<'s, str>, Bindings<'s>>,
 }
 impl<'s> BindingVisibility<'s> {
+    /// Whether this index has its language-owned semantic-name hook configured.
+    pub fn has_name_normalizer(&self) -> bool {
+        self.name_normalizer.is_some()
+    }
     pub fn contains(&self, name: &str, at: usize) -> bool {
         self.binding_at(name, at).is_some()
     }
     /// The winning declaration, preserving absent versus bound-but-unknown
     /// evidence for language-owned receiver resolution.
     pub fn binding_at(&self, name: &str, at: usize) -> Option<LexicalBinding<'s>> {
-        let (&name, bindings) = self.bindings.get_key_value(name)?;
-        let binding = bindings.at(at)?;
+        let name = normalize_name(self.name_normalizer, name);
+        let binding = self.bindings.get(name.as_ref())?.at(at)?;
         Some(LexicalBinding {
-            name,
+            name: binding.raw_name,
             identifier: binding.identifier,
             declaration: binding.declaration_bytes,
             visibility: (binding.start, binding.end),
@@ -165,6 +184,17 @@ impl<'s> BindingVisibility<'s> {
             function: binding.function,
         })
     }
+}
+struct ObjectEnvironment<'s> {
+    properties: Vec<(&'s str, Binding<'s>)>,
+    unscopables: HashSet<Cow<'s, str>>,
+    unscopables_at: usize,
+}
+struct WithLookup<'s> {
+    name: &'s str,
+    at: usize,
+    start: usize,
+    end: usize,
 }
 struct Call<'s> {
     location: SourceLocation,
@@ -178,13 +208,18 @@ struct Call<'s> {
 /// visits; `apply` indexes declarations once and never scans symbols per call.
 pub struct LexicalCallTargets<'s> {
     lang: TargetLang,
+    name_normalizer: Option<NameNormalizer>,
     semantics: Option<&'static crate::LanguageSemantics>,
     language: Cow<'static, str>,
     scopes: Vec<Scope>,
     functions: Vec<Scope>,
     param_lists: Vec<(usize, usize)>,
-    bindings: HashMap<&'s str, Vec<Binding>>,
+    bindings: HashMap<Cow<'s, str>, Vec<Binding<'s>>>,
     calls: Vec<Call<'s>>,
+    assignments: Vec<(&'s str, usize, Binding<'s>)>,
+    object_properties: HashMap<(usize, usize), ObjectEnvironment<'s>>,
+    object_mutations: Vec<(&'s str, usize)>,
+    with_lookups: Vec<WithLookup<'s>>,
     redirected_globals: Vec<(usize, usize)>,
 }
 impl<'s> LexicalCallTargets<'s> {
@@ -192,6 +227,7 @@ impl<'s> LexicalCallTargets<'s> {
     pub fn new(language: &str) -> Self {
         Self {
             lang: TargetLang::from_id(language),
+            name_normalizer: None,
             semantics: None,
             language: intern_language_cow(language),
             scopes: Vec::new(),
@@ -199,6 +235,10 @@ impl<'s> LexicalCallTargets<'s> {
             param_lists: Vec::new(),
             bindings: HashMap::new(),
             calls: Vec::new(),
+            assignments: Vec::new(),
+            object_properties: HashMap::new(),
+            object_mutations: Vec::new(),
+            with_lookups: Vec::new(),
             redirected_globals: Vec::new(),
         }
     }
@@ -207,6 +247,35 @@ impl<'s> LexicalCallTargets<'s> {
         let mut collector = Self::new(rules.id);
         collector.semantics = Some(rules);
         collector
+    }
+    /// Configure language-owned semantic names once. Reindexing existing keys
+    /// also supports a language observer first entered on a callable subtree.
+    pub fn set_name_normalizer(&mut self, normalizer: NameNormalizer) {
+        if self.name_normalizer.is_some() {
+            return;
+        }
+        self.name_normalizer = Some(normalizer);
+        let mut bindings: HashMap<Cow<'s, str>, Vec<Binding<'s>>> = HashMap::new();
+        for (_, values) in std::mem::take(&mut self.bindings) {
+            for binding in values {
+                bindings
+                    .entry(normalize_name(self.name_normalizer, binding.raw_name))
+                    .or_default()
+                    .push(binding);
+            }
+        }
+        self.bindings = bindings;
+        for environment in self.object_properties.values_mut() {
+            environment.unscopables = std::mem::take(&mut environment.unscopables)
+                .into_iter()
+                .map(|name| match name {
+                    Cow::Borrowed(name) => normalize_name(self.name_normalizer, name),
+                    Cow::Owned(name) => {
+                        Cow::Owned(normalize_name(self.name_normalizer, &name).into_owned())
+                    }
+                })
+                .collect();
+        }
     }
     /// Feed each node once, before visiting its children.
     #[inline]
@@ -244,6 +313,9 @@ impl<'s> LexicalCallTargets<'s> {
         }
 
         let kind = node.kind();
+        if matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript) {
+            self.observe_ecmascript_object_environment(node, source);
+        }
         if matches!(
             kind,
             "parameters"
@@ -317,7 +389,8 @@ impl<'s> LexicalCallTargets<'s> {
             && !native_bindings
             && !(matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript)
                 && matches!(kind, "function_expression" | "generator_function"))
-            && !self.functions.is_empty()
+            && (!self.functions.is_empty()
+                || matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript))
             && !matches!(
                 self.lang,
                 TargetLang::Ruby
@@ -333,9 +406,33 @@ impl<'s> LexicalCallTargets<'s> {
             // Keep its lexical binding so a same-named outer declaration
             // cannot hijack it; apply() uses the native callable's identity.
             self.record(name, node, kind, source, true, false);
+            if matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript)
+                && kind == "function_declaration"
+                && self.scopes.last().is_some_and(|scope| !scope.strict)
+                && node.parent().is_some_and(|body| {
+                    body.kind() == "statement_block"
+                        && body.parent().is_none_or(|parent| {
+                            !matches!(
+                                parent.kind(),
+                                "function_declaration"
+                                    | "function_expression"
+                                    | "method_definition"
+                                    | "arrow_function"
+                            )
+                        })
+                })
+            {
+                // Annex B's sloppy block declaration also updates the enclosing
+                // var environment; strict/module blocks retain only the lexical cell.
+                self.record(name, node, kind, source, true, true);
+            }
         }
         if push_scope {
+            let strict = self.scopes.last().is_some_and(|scope| scope.strict)
+                || (matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript)
+                    && (kind == "class_body" || Self::ecmascript_strict_scope(node, source)));
             let scope_val = Scope {
+                strict,
                 start: start_byte,
                 end: end_byte,
                 start_point: point(node),
@@ -379,9 +476,9 @@ impl<'s> LexicalCallTargets<'s> {
     }
     /// Borrow native binding facts without parsing or allocating another index.
     pub fn binding_facts(&self) -> impl Iterator<Item = LexicalBinding<'s>> + '_ {
-        self.bindings.iter().flat_map(|(&name, bindings)| {
+        self.bindings.values().flat_map(|bindings| {
             bindings.iter().map(move |binding| LexicalBinding {
-                name,
+                name: binding.raw_name,
                 identifier: binding.identifier,
                 declaration: binding.declaration_bytes,
                 visibility: (binding.start, binding.end),
@@ -406,12 +503,280 @@ impl<'s> LexicalCallTargets<'s> {
     /// Compile a reusable visibility index once, after observing the file.
     pub fn value_visibility(&self) -> BindingVisibility<'s> {
         BindingVisibility {
-            bindings: self
-                .bindings
-                .iter()
-                .map(|(&name, values)| (name, Bindings::new(values.clone())))
-                .collect(),
+            name_normalizer: self.name_normalizer,
+            bindings: self.resolved_bindings(),
         }
+    }
+    fn ecmascript_strict_scope(node: Node<'_>, source: &[u8]) -> bool {
+        if !matches!(
+            node.kind(),
+            "program"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "arrow_function"
+                | "method_definition"
+        ) {
+            return false;
+        }
+        let body = if node.kind() == "program" {
+            Some(node)
+        } else {
+            node.child_by_field_name("body")
+        };
+        let Some(body) = body else {
+            return false;
+        };
+        let mut cursor = body.walk();
+        if node.kind() == "program"
+            && body
+                .named_children(&mut cursor)
+                .any(|child| matches!(child.kind(), "import_statement" | "export_statement"))
+        {
+            return true;
+        }
+        let mut cursor = body.walk();
+        for statement in body.named_children(&mut cursor) {
+            if statement.kind() == "comment" {
+                continue;
+            }
+            let Some(value) = statement.named_child(0).filter(|value| {
+                statement.kind() == "expression_statement" && value.kind() == "string"
+            }) else {
+                break;
+            };
+            if matches!(text(value, source), "'use strict'" | "\"use strict\"") {
+                return true;
+            }
+        }
+        false
+    }
+    fn observe_ecmascript_object_environment(&mut self, node: Node<'_>, source: &'s [u8]) {
+        let mutation = match node.kind() {
+            "assignment_expression" | "augmented_assignment_expression" => {
+                node.child_by_field_name("left")
+            }
+            "update_expression" => node.child_by_field_name("argument"),
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .map(|operator| text(operator, source))
+                    == Some("delete") =>
+            {
+                node.child_by_field_name("argument")
+            }
+            _ => None,
+        };
+        if let Some(object) = mutation
+            .filter(|member| matches!(member.kind(), "member_expression" | "subscript_expression"))
+            .and_then(|member| member.child_by_field_name("object"))
+            .filter(|object| object.kind() == "identifier")
+        {
+            self.object_mutations
+                .push((text(object, source), object.start_byte()));
+        }
+        if node.kind() == "with_statement" {
+            let Some(object) = node
+                .child_by_field_name("object")
+                .and_then(Self::identifier)
+            else {
+                return;
+            };
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            self.with_lookups.push(WithLookup {
+                name: text(object, source),
+                at: object.start_byte(),
+                start: body.start_byte(),
+                end: body.end_byte(),
+            });
+            return;
+        }
+        if node.kind() != "variable_declarator"
+            || node
+                .parent()
+                .and_then(|parent| parent.child_by_field_name("kind"))
+                .map(|kind| text(kind, source))
+                != Some("const")
+        {
+            return;
+        }
+        let Some(name) = node
+            .child_by_field_name("name")
+            .filter(|name| name.kind() == "identifier")
+        else {
+            return;
+        };
+        let Some(object) = node
+            .child_by_field_name("value")
+            .filter(|value| value.kind() == "object")
+        else {
+            return;
+        };
+        let mut masked = HashSet::new();
+        let mut unscopables_at = 0;
+        let mut properties = Vec::new();
+        let mut cursor = object.walk();
+        for pair in object
+            .named_children(&mut cursor)
+            .filter(|pair| pair.kind() == "pair")
+        {
+            let (Some(key), Some(value)) = (
+                pair.child_by_field_name("key"),
+                pair.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            if key.kind() == "computed_property_name" {
+                let Some(member) = key
+                    .named_child(0)
+                    .filter(|member| member.kind() == "member_expression")
+                else {
+                    continue;
+                };
+                if member.child_by_field_name("object").is_some_and(|object| {
+                    normalize_name(self.name_normalizer, text(object, source)).as_ref() == "Symbol"
+                }) && member
+                    .child_by_field_name("property")
+                    .is_some_and(|property| {
+                        normalize_name(self.name_normalizer, text(property, source)).as_ref()
+                            == "unscopables"
+                    })
+                    && value.kind() == "object"
+                {
+                    unscopables_at = member.start_byte();
+                    let mut cursor = value.walk();
+                    for entry in value.named_children(&mut cursor) {
+                        if entry
+                            .child_by_field_name("value")
+                            .is_some_and(|value| value.kind() == "true")
+                            && let Some(key) = entry
+                                .child_by_field_name("key")
+                                .filter(|key| key.kind() == "property_identifier")
+                        {
+                            masked.insert(normalize_name(self.name_normalizer, text(key, source)));
+                        }
+                    }
+                }
+                continue;
+            }
+            if key.kind() != "property_identifier" {
+                continue;
+            }
+            let callable = matches!(
+                value.kind(),
+                "function_expression" | "generator_function" | "arrow_function"
+            );
+            properties.push((
+                text(key, source),
+                Binding {
+                    raw_name: text(key, source),
+                    start: 0,
+                    end: 0,
+                    declaration: (
+                        point(value),
+                        (value.end_position().row + 1, value.end_position().column),
+                    ),
+                    function: self.functions.last().map(|scope| scope.start),
+                    parameter: false,
+                    function_declaration: false,
+                    callable,
+                    identifier: None,
+                    declaration_bytes: (value.start_byte(), value.end_byte()),
+                },
+            ));
+        }
+        self.object_properties.insert(
+            (name.start_byte(), name.end_byte()),
+            ObjectEnvironment {
+                properties,
+                unscopables: masked,
+                unscopables_at,
+            },
+        );
+    }
+    fn resolved_bindings(&self) -> HashMap<Cow<'s, str>, Bindings<'s>> {
+        let mut bindings: HashMap<_, _> = self
+            .bindings
+            .iter()
+            .map(|(name, values)| (name.clone(), Bindings::new(values.clone())))
+            .collect();
+        // Assignment updates a cell; it never introduces a function-local
+        // declaration. Resolve after the complete walk so hoisting and TDZ
+        // declarations participate in selecting the owning lexical cell.
+        let mut invalidated = HashSet::new();
+        let mut unresolved: HashMap<Cow<'s, str>, Vec<Binding<'s>>> = HashMap::new();
+        for &(name, at, marker) in &self.assignments {
+            let name = normalize_name(self.name_normalizer, name);
+            if let Some(binding) = bindings.get(name.as_ref()).and_then(|values| values.at(at)) {
+                invalidated.insert((name, binding.identifier, binding.declaration_bytes));
+            } else {
+                unresolved.entry(name).or_default().push(marker);
+            }
+        }
+        for (name, values) in &mut bindings {
+            for binding in &mut values.values {
+                if invalidated.contains(&(
+                    name.clone(),
+                    binding.identifier,
+                    binding.declaration_bytes,
+                )) {
+                    binding.callable = false;
+                }
+            }
+        }
+        for (name, mut markers) in unresolved {
+            if let Some(existing) = bindings.remove(name.as_ref()) {
+                markers.extend(existing.values);
+            }
+            bindings.insert(name, Bindings::new(markers));
+        }
+        // Closed with environments contribute lexical lookup candidates only
+        // inside their body. Unscopables entries deliberately leave outer cells.
+        let mutated_objects: HashSet<_> = self
+            .object_mutations
+            .iter()
+            .filter_map(|&(name, at)| {
+                bindings
+                    .get(normalize_name(self.name_normalizer, name).as_ref())
+                    .and_then(|values| values.at(at))
+                    .and_then(|binding| binding.identifier)
+            })
+            .collect();
+        let mut introduced: HashMap<Cow<'s, str>, Vec<Binding<'s>>> = HashMap::new();
+        for lookup in &self.with_lookups {
+            let Some(properties) = bindings
+                .get(normalize_name(self.name_normalizer, lookup.name).as_ref())
+                .and_then(|values| values.at(lookup.at))
+                .and_then(|binding| binding.identifier)
+                .filter(|identifier| !mutated_objects.contains(identifier))
+                .and_then(|identifier| self.object_properties.get(&identifier))
+            else {
+                continue;
+            };
+            let builtin_symbol = bindings
+                .get("Symbol")
+                .and_then(|values| values.at(properties.unscopables_at))
+                .is_none();
+            for &(name, mut property) in &properties.properties {
+                let name = normalize_name(self.name_normalizer, name);
+                if builtin_symbol && properties.unscopables.contains(name.as_ref()) {
+                    continue;
+                }
+                property.start = lookup.start;
+                property.end = lookup.end;
+                introduced.entry(name).or_default().push(property);
+            }
+        }
+        for (name, mut properties) in introduced {
+            if let Some(existing) = bindings.remove(name.as_ref()) {
+                properties.extend(existing.values);
+            }
+            bindings.insert(name, Bindings::new(properties));
+        }
+        bindings
     }
     /// Record language-proven binders over an explicit half-open visibility range.
     /// Pattern traversal records identifiers only; adapters exclude expressions/types.
@@ -453,23 +818,27 @@ impl<'s> LexicalCallTargets<'s> {
         if name.is_empty() || (name == "_" && self.lang != TargetLang::Lua) || start >= end {
             return;
         }
-        self.bindings.entry(name).or_default().push(Binding {
-            start,
-            end,
-            declaration: (
-                point(declaration),
-                (
-                    declaration.end_position().row + 1,
-                    declaration.end_position().column,
+        self.bindings
+            .entry(normalize_name(self.name_normalizer, name))
+            .or_default()
+            .push(Binding {
+                raw_name: name,
+                start,
+                end,
+                declaration: (
+                    point(declaration),
+                    (
+                        declaration.end_position().row + 1,
+                        declaration.end_position().column,
+                    ),
                 ),
-            ),
-            function: self.functions.last().map(|scope| scope.start),
-            parameter: false,
-            function_declaration: false,
-            callable: false,
-            identifier,
-            declaration_bytes: (declaration.start_byte(), declaration.end_byte()),
-        });
+                function: self.functions.last().map(|scope| scope.start),
+                parameter: false,
+                function_declaration: false,
+                callable: false,
+                identifier,
+                declaration_bytes: (declaration.start_byte(), declaration.end_byte()),
+            });
     }
     /// Bind a callable's source declaration even when its displayed name differs
     /// from its private lexical name (for example a named function expression).
@@ -486,23 +855,27 @@ impl<'s> LexicalCallTargets<'s> {
         if name.is_empty() || (name == "_" && self.lang != TargetLang::Lua) || start >= end {
             return;
         }
-        self.bindings.entry(name).or_default().push(Binding {
-            start,
-            end,
-            declaration: (
-                point(declaration),
-                (
-                    declaration.end_position().row + 1,
-                    declaration.end_position().column,
+        self.bindings
+            .entry(normalize_name(self.name_normalizer, name))
+            .or_default()
+            .push(Binding {
+                raw_name: name,
+                start,
+                end,
+                declaration: (
+                    point(declaration),
+                    (
+                        declaration.end_position().row + 1,
+                        declaration.end_position().column,
+                    ),
                 ),
-            ),
-            function: self.functions.last().map(|scope| scope.start),
-            parameter: false,
-            function_declaration: true,
-            callable: true,
-            identifier: Some((name_node_start, name_node_end)),
-            declaration_bytes: (declaration.start_byte(), declaration.end_byte()),
-        });
+                function: self.functions.last().map(|scope| scope.start),
+                parameter: false,
+                function_declaration: true,
+                callable: true,
+                identifier: Some((name_node_start, name_node_end)),
+                declaration_bytes: (declaration.start_byte(), declaration.end_byte()),
+            });
     }
     fn record(
         &mut self,
@@ -536,31 +909,35 @@ impl<'s> LexicalCallTargets<'s> {
         } else {
             declaration.end_byte()
         };
-        self.bindings.entry(name).or_default().push(Binding {
-            start,
-            end: scope.end,
-            declaration: (point(declaration), (end.row + 1, end.column)),
-            function: self.functions.last().map(|scope| scope.start),
-            parameter,
-            function_declaration: matches!(
-                declaration_kind,
-                "function_declaration"
-                    | "generator_function_declaration"
-                    | "function_definition"
-                    | "function_item"
-                    | "local_function_statement"
-            ),
-            callable: matches!(
-                declaration_kind,
-                "function_declaration"
-                    | "generator_function_declaration"
-                    | "function_definition"
-                    | "function_item"
-                    | "local_function_statement"
-            ),
-            identifier,
-            declaration_bytes: (declaration.start_byte(), declaration.end_byte()),
-        });
+        self.bindings
+            .entry(normalize_name(self.name_normalizer, name))
+            .or_default()
+            .push(Binding {
+                raw_name: name,
+                start,
+                end: scope.end,
+                declaration: (point(declaration), (end.row + 1, end.column)),
+                function: self.functions.last().map(|scope| scope.start),
+                parameter,
+                function_declaration: matches!(
+                    declaration_kind,
+                    "function_declaration"
+                        | "generator_function_declaration"
+                        | "function_definition"
+                        | "function_item"
+                        | "local_function_statement"
+                ),
+                callable: matches!(
+                    declaration_kind,
+                    "function_declaration"
+                        | "generator_function_declaration"
+                        | "function_definition"
+                        | "function_item"
+                        | "local_function_statement"
+                ),
+                identifier,
+                declaration_bytes: (declaration.start_byte(), declaration.end_byte()),
+            });
     }
     fn identifier(mut node: Node<'_>) -> Option<Node<'_>> {
         for _ in 0..64 {
@@ -737,6 +1114,32 @@ impl<'s> LexicalCallTargets<'s> {
             _ => None,
         };
         if let Some(name) = candidate.and_then(Self::identifier) {
+            if kind == "assignment_expression"
+                && matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript)
+            {
+                if let Some(scope) = self.scopes.last() {
+                    self.assignments.push((
+                        text(name, source),
+                        name.start_byte(),
+                        Binding {
+                            raw_name: text(name, source),
+                            start: scope.start,
+                            end: scope.end,
+                            declaration: (
+                                point(node),
+                                (node.end_position().row + 1, node.end_position().column),
+                            ),
+                            function: self.functions.last().map(|scope| scope.start),
+                            parameter: false,
+                            function_declaration: false,
+                            callable: false,
+                            identifier: None,
+                            declaration_bytes: (node.start_byte(), node.end_byte()),
+                        },
+                    ));
+                }
+                return;
+            }
             let hoist = self.lang == TargetLang::Python
                 || (matches!(self.lang, TargetLang::Javascript | TargetLang::Typescript)
                     && node
@@ -876,18 +1279,16 @@ impl<'s> LexicalCallTargets<'s> {
     }
     /// Attach proven value-call provenance after native finalization. Existing
     /// callable symbols inside a binding declaration retain their precise target.
-    pub fn apply(mut self, path: &Path, symbols: &[Symbol], relations: &mut Vec<Relation>) {
+    pub fn apply(self, path: &Path, symbols: &[Symbol], relations: &mut Vec<Relation>) {
         if self.calls.is_empty()
             || (self.bindings.is_empty()
+                && self.assignments.is_empty()
                 && self.redirected_globals.is_empty()
                 && !self.calls.iter().any(|call| call.force))
         {
             return;
         }
-        let bindings: HashMap<_, _> = std::mem::take(&mut self.bindings)
-            .into_iter()
-            .map(|(n, v)| (n, Bindings::new(v)))
-            .collect();
+        let bindings = self.resolved_bindings();
         self.apply_with_bindings(path, symbols, relations, &bindings);
     }
 
@@ -915,7 +1316,7 @@ impl<'s> LexicalCallTargets<'s> {
         path: &Path,
         symbols: &[Symbol],
         relations: &mut Vec<Relation>,
-        bindings: &HashMap<&'s str, Bindings>,
+        bindings: &HashMap<Cow<'s, str>, Bindings<'s>>,
     ) {
         let mut owners: Vec<&Symbol> = Vec::new();
         for symbol in symbols.iter().filter(|s| {
@@ -953,7 +1354,7 @@ impl<'s> LexicalCallTargets<'s> {
         }
         for call in self.calls {
             let binding = bindings
-                .get(call.name)
+                .get(normalize_name(self.name_normalizer, call.name).as_ref())
                 .and_then(|b| b.at(call.byte))
                 .filter(|binding| {
                     // Rust fn items do not capture enclosing value bindings;

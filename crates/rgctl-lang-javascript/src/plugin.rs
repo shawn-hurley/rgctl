@@ -43,10 +43,8 @@ impl JavaScriptPlugin {
     fn find_containing_class_name(&self, node: Node, source: &[u8]) -> Option<String> {
         let mut current = node;
         while let Some(parent) = current.parent() {
-            if parent.kind() == "class"
-                && parent.child_by_field_name("name").is_none()
-                && let Some(name) =
-                    rgctl_plugin_helpers::ecmascript::default_export_class_name(parent, source)
+            if let Some(name) =
+                rgctl_plugin_helpers::ecmascript::class_expression_name(parent, source)
             {
                 return Some(name);
             }
@@ -140,7 +138,7 @@ impl JavaScriptPlugin {
                 self.find_containing_class_name(node, source)
                     .map(|c| format!("{c}.{raw_name}"))
             } else {
-                None
+                rgctl_plugin_helpers::ecmascript::object_literal_callable_name(node, source)
             };
             (raw_name, qualified_name, serde_json::Value::Null)
         };
@@ -248,7 +246,8 @@ impl JavaScriptPlugin {
             }
         }
 
-        let name = name
+        let name = rgctl_plugin_helpers::ecmascript::class_expression_name(node, source)
+            .or(name)
             .or_else(|| rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source))
             .unwrap_or_else(|| "AnonymousClass".to_string());
 
@@ -477,7 +476,21 @@ impl JavaScriptPlugin {
             }),
             ..Default::default()
         };
-        rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, None);
+        let inline_name = node
+            .child_by_field_name("declaration")
+            .filter(|declaration| {
+                matches!(
+                    declaration.kind(),
+                    "function_declaration" | "generator_function_declaration" | "class_declaration"
+                )
+            })
+            .filter(|_| {
+                !node
+                    .children(&mut node.walk())
+                    .any(|child| child.kind() == "default")
+            })
+            .and_then(|declaration| declaration.child_by_field_name("name"));
+        rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, inline_name);
         Some(symbol)
     }
 
@@ -494,11 +507,8 @@ impl JavaScriptPlugin {
         match node.kind() {
             "class_declaration" | "class"
                 if node.kind() != "class"
-                    || (node.child_by_field_name("name").is_none()
-                        && rgctl_plugin_helpers::ecmascript::default_export_class_name(
-                            node, source,
-                        )
-                        .is_some()) =>
+                    || rgctl_plugin_helpers::ecmascript::class_expression_name(node, source)
+                        .is_some() =>
             {
                 symbols.push(self.extract_class(node, source, file_path)?);
             }
@@ -511,15 +521,15 @@ impl JavaScriptPlugin {
                 ));
             }
             "export_statement" => {
-                symbols.extend(rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
-                    node,
-                    source,
-                    file_path,
-                    "javascript",
+                symbols.extend(rgctl_plugin_helpers::ecmascript::merge_export_declaration(
+                    self.extract_export_symbol(node, source, file_path),
+                    rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
+                        node,
+                        source,
+                        file_path,
+                        "javascript",
+                    ),
                 ));
-                if let Some(sym) = self.extract_export_symbol(node, source, file_path) {
-                    symbols.push(sym);
-                }
             }
             _ => {}
         }
@@ -570,13 +580,8 @@ impl JavaScriptPlugin {
             rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
         let mut import_call_sites = Vec::new();
-        let mut array_prototype_exposed = false;
 
         while let Some((node, depth)) = stack.pop() {
-            array_prototype_exposed |=
-                rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
-                    node, source,
-                );
             lexical_targets.observe(node, source);
             if depth > MAX_TREE_DEPTH {
                 continue;
@@ -594,33 +599,21 @@ impl JavaScriptPlugin {
         }
         let values = lexical_targets.value_visibility();
         lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
-        let receivers = crate::semantics::ReceiverTargets::new(root, source, symbols, &values);
-        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
-        let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+        let selections = rgctl_plugin_helpers::ecmascript_calls::CallSelections::new(
+            root,
+            source,
             symbols,
-            rgctl_plugin_helpers::qualified_names::file_module(file_path),
-            array_prototype_exposed,
+            &values,
+            file_path,
+            "javascript",
         );
-        let mut standard_callbacks = Vec::new();
+        let mut selected_calls = Vec::new();
+        selections.module_invocations(&mut selected_calls);
+        selections.property_invocations(&mut selected_calls);
         for (node, range) in import_call_sites {
-            receivers.annotate(node, source, &values, &mut relations[range.clone()]);
-            crate::semantics::annotate_import_call(
-                node,
-                source,
-                &import_index,
-                &values,
-                &mut relations[range.clone()],
-            );
-            standard_calls.annotate(
-                node,
-                source,
-                &values,
-                &import_index,
-                &mut relations[range],
-                &mut standard_callbacks,
-            );
+            selections.annotate(node, &mut relations[range], &mut selected_calls);
         }
-        relations.extend(standard_callbacks);
+        relations.extend(selected_calls);
     }
 
     pub(crate) fn is_unresolved_callee(&self, func: Node, source: &[u8]) -> bool {
@@ -755,8 +748,12 @@ impl JavaScriptPlugin {
             .collect();
         let file_path_str = file_path.to_string_lossy();
         let mut stack = vec![(root, 0usize)];
+        let mut lexical =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
+        let mut constructor_sites = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
+            lexical.observe(node, source);
             if depth > MAX_TREE_DEPTH {
                 continue;
             }
@@ -768,6 +765,7 @@ impl JavaScriptPlugin {
                         .unwrap_or_else(|| from_fn.name.clone());
                     if let Some(ctor) = node.child_by_field_name("constructor") {
                         if let Some(target) = type_name_from_node(ctor, source) {
+                            let first = relations.len();
                             relations.push(Relation {
                                 from,
                                 to: simple_type_name(&target),
@@ -778,12 +776,27 @@ impl JavaScriptPlugin {
                                 to_type_hint: None,
                                 ..Default::default()
                             });
+                            constructor_sites.push((node, first..relations.len()));
                         }
                     }
                 }
             }
             push_tree_children(&mut stack, node, depth);
         }
+        let values = lexical.value_visibility();
+        let selections = rgctl_plugin_helpers::ecmascript_calls::CallSelections::new(
+            root,
+            source,
+            symbols,
+            &values,
+            file_path,
+            "javascript",
+        );
+        let mut selected_calls = Vec::new();
+        for (node, range) in constructor_sites {
+            selections.annotate(node, &mut relations[range], &mut selected_calls);
+        }
+        relations.extend(selected_calls);
     }
 
     fn relations_from_tree(
@@ -1230,7 +1243,6 @@ impl LanguagePlugin for JavaScriptPlugin {
         }
     }
 }
-
 #[cfg(test)]
 #[path = "tests/plugin_tests.rs"]
 mod tests;

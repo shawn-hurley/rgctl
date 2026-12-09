@@ -10,6 +10,7 @@ struct Context {
     block_scope: (OperandSpan, bool),
     static_field: bool,
     capture_barrier: Option<Uuid>,
+    lexical_owner: Uuid,
 }
 struct ScopeEvent {
     at: u32,
@@ -21,6 +22,7 @@ pub(super) struct EnvironmentScopes<'source> {
     pub(super) native_bindings: Vec<rgctl_plugin_api::LexicalBinding<'source>>,
     pub(super) native_visibility: Option<rgctl_plugin_api::BindingVisibility<'source>>,
     definition_owners: HashMap<OperandSpan, Uuid>,
+    pub(super) lexical_owners: HashMap<Uuid, Uuid>,
     literal_definitions: HashSet<OperandSpan>,
     capture_barriers: HashMap<Uuid, Option<Uuid>>,
     events: Vec<ScopeEvent>,
@@ -51,6 +53,7 @@ impl<'source> EnvironmentScopes<'source> {
             block_scope: (root_span, false),
             static_field: false,
             capture_barrier: None,
+            lexical_owner: module,
         };
         let package = environment_children(root)
             .find(|n| n.kind() == "package_declaration")
@@ -65,6 +68,7 @@ impl<'source> EnvironmentScopes<'source> {
             native_bindings: Vec::new(),
             native_visibility: None,
             definition_owners: HashMap::new(),
+            lexical_owners: HashMap::new(),
             literal_definitions: HashSet::new(),
             capture_barriers: HashMap::new(),
             events: Vec::new(),
@@ -100,6 +104,12 @@ impl<'source> EnvironmentScopes<'source> {
                     result.literal_definitions.insert(at);
                 }
                 context.owner = owner;
+                if matches!(language, "javascript" | "typescript" | "tsx") {
+                    if node.kind() != "arrow_function" {
+                        context.lexical_owner = owner;
+                    }
+                    result.lexical_owners.insert(owner, context.lexical_owner);
+                }
                 context.static_field = false;
                 if node.kind() == "function_item"
                     && semantics.is_some_and(|rules| !rules.function_items_capture)

@@ -443,10 +443,10 @@ impl Extractor {
                 })
             });
             if let Some(namespace) = file_namespace.as_deref()
-                && let Some(symbol) = extracted
-                    .symbols
-                    .iter_mut()
-                    .find(|symbol| symbol.import_binding.is_none())
+                && let Some(symbol) = extracted.symbols.iter_mut().find(|symbol| {
+                    symbol.symbol_type != rgctl_plugin_api::SymbolType::Import
+                        || symbol.import_binding.is_none()
+                })
             {
                 if plugin.language_id() == "go" {
                     symbol.language = Some("go".into());
@@ -616,6 +616,9 @@ impl Extractor {
             .filter_map(|r| r.standard_call.as_deref())
         {
             builder.register_standard_callable(call.callable);
+            if let rgctl_plugin_api::StandardCallRole::BuiltinCallback { target } = call.role {
+                builder.register_standard_callable(target);
+            }
         }
         builder.begin_file_batch(&extraction.path);
         let path_lossy = extraction.path.to_string_lossy();

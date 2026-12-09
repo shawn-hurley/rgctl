@@ -141,8 +141,11 @@ class Leaf extends Middle { override work(value: number): number { return 3; } }
 class Decoy { work(value: number): number { return 4; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn plain_methods_override_only_the_nearest_real_source_owner() {
+fn o5_plain_methods_override_only_the_nearest_real_source_owner() {
     let built = graph_with_facts(&[("plain.ts", PLAIN)]);
     inventory(&built, 4, 4);
     let base = method(
@@ -177,8 +180,11 @@ class Child extends Base {
 class Decoy { work(value: boolean): number { return 31; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn overloaded_parent_keeps_each_signature_but_child_overrides_its_one_implementation() {
+fn o5_overloaded_parent_keeps_each_signature_but_child_overrides_its_one_implementation() {
     let built = graph_with_facts(&[("overloads.ts", PARENT_OVERLOADS)]);
     inventory(&built, 5, 3);
     let number = method(
@@ -228,8 +234,11 @@ class Middle extends Base {
 class Leaf extends Middle { override work(value: number | string): number { return 3; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn paired_overload_signatures_do_not_create_redundant_or_transitive_overrides() {
+fn o5_paired_overload_signatures_do_not_create_redundant_or_transitive_overrides() {
     let built = graph_with_facts(&[("families.ts", BOTH_OVERLOADS)]);
     inventory(&built, 7, 3);
     let base = method(
@@ -257,8 +266,11 @@ const STATIC: &str = r#"class Base { static work(value: number): number { return
 class Child extends Base { static override work(value: number): number { return 2; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn explicit_static_override_replaces_the_inherited_static_implementation() {
+fn o5_explicit_static_override_replaces_the_inherited_static_implementation() {
     let built = graph_with_facts(&[("static.ts", STATIC)]);
     inventory(&built, 2, 2);
     let base = method(
@@ -286,8 +298,11 @@ class Child extends Base {
 }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn same_named_static_and_instance_methods_keep_distinct_ids_and_override_families() {
+fn o5_same_named_static_and_instance_methods_keep_distinct_ids_and_override_families() {
     let built = graph_with_facts(&[("dual.ts", DUAL)]);
     inventory(&built, 4, 2);
     let base = method(
@@ -323,8 +338,11 @@ class InstanceBase { work(value: number): number { return 3; } }
 class StaticChild extends InstanceBase { static work(value: number): number { return 4; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn a_same_named_member_in_the_other_dispatch_mode_does_not_override() {
+fn o5_a_same_named_member_in_the_other_dispatch_mode_does_not_override() {
     let built = graph_with_facts(&[("mixed.ts", MIXED)]);
     inventory(&built, 4, 4);
     overrides(&built, &[]);
@@ -342,8 +360,11 @@ class Child extends Base {
 }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn protected_methods_override_but_private_brands_and_constructors_stay_separate() {
+fn o5_protected_methods_override_but_private_brands_and_constructors_stay_separate() {
     let built = graph_with_facts(&[("private.ts", PRIVATE)]);
     inventory(&built, 6, 2);
     let base = method(
@@ -386,8 +407,11 @@ class Child extends Base implements Contract {
 }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn a_real_body_implements_each_abstract_interface_signature_when_no_parent_body_exists() {
+fn o5_a_real_body_implements_each_abstract_interface_signature_when_no_parent_body_exists() {
     let built = graph_with_facts(&[("abstract.ts", ABSTRACT)]);
     inventory(&built, 4, 3);
     let number = method(
@@ -417,8 +441,11 @@ fn a_real_body_implements_each_abstract_interface_signature_when_no_parent_body_
     overrides(&built, &[(child, base), (child, number), (child, string)]);
 }
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn same_basename_modules_do_not_cross_link_overrides_or_adapter_owners() {
+fn o5_same_basename_modules_do_not_cross_link_overrides_or_adapter_owners() {
     let left = "export class Base { work(value: number): number { return 1; } }\nexport class Child extends Base { override work(value: number): number { return 2; } }\n";
     let right = "export class Base { work(value: number): number { return 3; } }\nexport class Child extends Base { override work(value: number): number { return 4; } }\n";
     let built = graph_with_facts(&[("left/shared.ts", left), ("right/shared.ts", right)]);
@@ -451,8 +478,11 @@ class Child extends External { work(value: number): number { return 1; } }
 class Decoy { work(value: number): number { return 2; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn an_unavailable_parent_member_does_not_bind_a_same_named_unrelated_method() {
+fn o5_an_unavailable_parent_member_does_not_bind_a_same_named_unrelated_method() {
     let built = graph_with_facts(&[("missing.ts", MISSING)]);
     inventory(&built, 2, 3);
     overrides(&built, &[]);
@@ -462,8 +492,11 @@ const BROADER: &str = r#"class Base { work(value: number): number { return 1; } 
 class Child extends Base { override work(): number { return 2; } }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn a_compatible_parameter_shape_change_still_overrides_the_same_method_slot() {
+fn o5_a_compatible_parameter_shape_change_still_overrides_the_same_method_slot() {
     let built = graph_with_facts(&[("compatible.ts", BROADER)]);
     inventory(&built, 2, 2);
     let base = method(
@@ -481,8 +514,11 @@ fn a_compatible_parameter_shape_change_still_overrides_the_same_method_slot() {
     overrides(&built, &[(child, base)]);
 }
 
+// Contract: [G1](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g1)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn body_edits_layout_and_snapshot_keep_overload_declaration_ids_and_hash_boundaries() {
+fn g1_body_edits_layout_and_snapshot_keep_overload_declaration_ids_and_hash_boundaries() {
     let built = graph_with_facts(&[("identities.ts", PARENT_OVERLOADS)]);
     inventory(&built, 5, 3);
     let base = method(
@@ -614,8 +650,11 @@ fn source_call(
     );
 }
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn compiler_selected_overload_calls_and_runtime_override_edges_have_separate_targets() {
+fn o5_compiler_selected_overload_calls_and_runtime_override_edges_have_separate_targets() {
     // User-approved policy: Calls follows the exposed compiler-selected overload;
     // Overrides follows the nearest actual implementation when one exists.
     let built = graph_with_facts(&[("calls.ts", CALLS)]);
@@ -692,8 +731,11 @@ function instanceCall(value: Base): number { return value.work(7); }
 function staticCall(): number { return Base.work(7); }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn same_named_static_and_instance_calls_select_their_own_source_declarations() {
+fn o5_same_named_static_and_instance_calls_select_their_own_source_declarations() {
     let built = graph_with_facts(&[("dual_calls.ts", DUAL_CALLS)]);
     inventory(&built, 6, 2);
     let instance = method(
@@ -753,8 +795,11 @@ class Second implements Contract { work(value: number | string): number { return
 function throughContract(value: Contract): number { return value.work(7); }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn interface_receiver_calls_its_selected_contract_without_guessing_an_implementation() {
+fn o5_interface_receiver_calls_its_selected_contract_without_guessing_an_implementation() {
     let built = graph_with_facts(&[("contract_calls.ts", INTERFACE_CALLS)]);
     inventory(&built, 5, 3);
     let number = method(
@@ -797,8 +842,11 @@ class Child extends Base {
 }
 "#;
 
+// Contract: [O5](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#o5)
+// Contract: [TS4](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#ts4)
+// Existing source-to-final-graph override/overload identity witness.
 #[test]
-fn static_and_instance_overload_declarations_also_keep_separate_stable_nodes() {
+fn o5_static_and_instance_overload_declarations_also_keep_separate_stable_nodes() {
     let built = graph_with_facts(&[("dual_overloads.ts", DUAL_OVERLOADS)]);
     inventory(&built, 8, 2);
     let declarations = [

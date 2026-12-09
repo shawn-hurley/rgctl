@@ -5,10 +5,13 @@
 //! Uses contiguous adjacency lists with u32 indices for cache-friendly traversal.
 //! Column-oriented metadata (names, parameters, call-site lines) avoids cloning nodes.
 
+use crate::hash_maps::FxHashMap;
 use rgctl_error::{Error, Result};
 use rgctl_graph::backend::MemoryBackend;
 use rgctl_graph::schema::{CallType, EdgeType, GraphParameter, NodeType};
+use rgctl_plugin_api::StandardCallable;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 /// A function node in the call graph (kept for backward compatibility).
@@ -65,6 +68,10 @@ pub struct CallGraph {
     /// Formal parameter names for each function node.
     pub parameters: Vec<Vec<String>>,
 
+    /// Canonical synthetic APIs verified once at the backend projection boundary.
+    /// Sparse: ordinary source functions do not acquire another metadata column.
+    standard_callables: FxHashMap<Uuid, StandardCallable>,
+
     /// Call-site metadata for each outgoing edge instance
     call_edge_meta: Vec<Vec<CallEdgeMeta>>,
 
@@ -89,6 +96,28 @@ impl Default for CallEdgeMeta {
             argument_names: Vec::new(),
         }
     }
+}
+
+/// The same stable identity recipe used by the standard-call producer. The
+/// catalog is bounded and process-wide; no source name/profile matching occurs
+/// during summary dispatch. A matching UUID alone is not synthetic provenance.
+fn standard_callable_ids() -> &'static [(Uuid, StandardCallable)] {
+    static IDS: OnceLock<Vec<(Uuid, StandardCallable)>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        StandardCallable::catalog()
+            .map(|api| {
+                (
+                    rgctl_graph::stable_key::deterministic_node_id(
+                        Some(api.profile()),
+                        api.qualified_name(),
+                        NodeType::Function,
+                        Some(api.qualified_name()),
+                    ),
+                    api,
+                )
+            })
+            .collect()
+    })
 }
 
 impl CallGraph {
@@ -123,6 +152,32 @@ impl CallGraph {
                 names.push(String::new());
                 file_paths.push(String::new());
                 parameters.push(Vec::new());
+            }
+        }
+
+        let mut standard_callables = FxHashMap::default();
+        // At most catalog.len() checks, regardless of ordinary function count.
+        // This trusts the existing reserved synthetic identity/classification
+        // contract, not arbitrary display strings or source declarations.
+        for &(id, api) in standard_callable_ids() {
+            if !id_to_index.contains_key(&id) {
+                continue;
+            }
+            let canonical = backend
+                .with_node(id, |node| {
+                    node.node_type == NodeType::Function
+                        && node.labels.iter().any(|label| label == "standard_library")
+                        && node.start_line.is_none()
+                        && node.end_line.is_none()
+                        && node.start_byte.is_none()
+                        && node.end_byte.is_none()
+                        && node.name_rel_offset.is_none()
+                        && node.name_span_overflow.is_none()
+                        && node.name_token_len.is_none()
+                })?
+                .unwrap_or(false);
+            if canonical {
+                standard_callables.insert(id, api);
             }
         }
 
@@ -162,9 +217,30 @@ impl CallGraph {
             line_numbers,
             parameters,
             call_edge_meta,
+            standard_callables,
             nodes_cache: None,
             edges_cache: None,
         })
+    }
+
+    /// Typed synthetic identity captured before presentation columns can change.
+    pub(crate) fn standard_callable(&self, function: Uuid) -> Option<StandardCallable> {
+        self.standard_callables.get(&function).copied()
+    }
+    /// Resolve a native builtin value only through the already-validated graph
+    /// projection. The fixed catalog reverse index is process-wide, not a scan
+    /// of function display columns or a second provenance authority.
+    pub(crate) fn standard_callable_id(&self, api: StandardCallable) -> Option<Uuid> {
+        static IDS: OnceLock<FxHashMap<StandardCallable, Uuid>> = OnceLock::new();
+        let id = *IDS
+            .get_or_init(|| {
+                standard_callable_ids()
+                    .iter()
+                    .map(|&(id, api)| (api, id))
+                    .collect()
+            })
+            .get(&api)?;
+        (self.standard_callables.get(&id) == Some(&api)).then_some(id)
     }
 
     /// Number of functions in the call graph.
@@ -435,6 +511,10 @@ fn parse_argument_names(properties: &HashMap<String, String>) -> Vec<String> {
     args.sort_by_key(|(idx, _)| *idx);
     args.into_iter().map(|(_, name)| name).collect()
 }
+
+#[cfg(test)]
+#[path = "callgraph_builtin_identity_tests.rs"]
+mod builtin_identity_tests;
 
 #[cfg(test)]
 mod tests {

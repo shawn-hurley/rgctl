@@ -6,10 +6,12 @@ use crate::operands::*;
 #[derive(Default)]
 pub(super) struct OperandAnchors {
     names: FxHashMap<String, OperandNameId>,
-    values: FxHashMap<(u32, u32), ExpressionId>,
+    pub(super) values: FxHashMap<(u32, u32), ExpressionId>,
     assignments: FxHashMap<(u32, u32), ExpressionId>,
     reads: Vec<(OperandSpan, ExpressionId, OperandNameId)>,
     slots: FxHashMap<String, LocalSlotId>,
+    captured_reads: FxHashSet<ExpressionId>,
+    entry_cells: FxHashMap<(BlockId, LocalSlotId), Option<ExpressionId>>,
 }
 
 fn checked_index(value: usize) -> Result<u32> {
@@ -87,11 +89,22 @@ impl CfgBuilder<'_> {
     }
 
     pub(super) fn capture_formal_write(&mut self, scoped: &str, value: ExpressionId) -> Result<()> {
+        self.capture_formal_cell(scoped, Some(value))
+    }
+
+    pub(super) fn capture_formal_cell(
+        &mut self,
+        scoped: &str,
+        value: Option<ExpressionId>,
+    ) -> Result<()> {
         let slot = self.operand_slot(scoped)?;
         let statement = self.operand_statement()?;
+        self.operand_anchors
+            .entry_cells
+            .insert((statement.block, slot), value);
         self.cfg.operands.local_writes.push(LocalWriteFact {
             slot,
-            value: Some(value),
+            value,
             statement,
         });
         Ok(())
@@ -114,26 +127,44 @@ impl CfgBuilder<'_> {
             .operand_anchors
             .reads
             .partition_point(|(span, _, _)| span.start < end);
-        let selected: Vec<_> = self.operand_anchors.reads[first..last]
-            .iter()
-            .filter(|(span, _, name)| {
-                span.end <= end
-                    && self
-                        .cfg
-                        .operands
-                        .operand_name(*name)
-                        .is_some_and(|n| used.iter().any(|v| v == n))
-            })
-            .map(|(_, value, name)| {
-                (
-                    *value,
-                    self.resolve_local(self.cfg.operands.operand_name(*name).unwrap_or("")),
-                )
-            })
-            .collect();
+        let selected: Vec<_> =
+            self.operand_anchors.reads[first..last]
+                .iter()
+                .filter(|(span, value, name)| {
+                    (!self.ecma()
+                        || self.ecma_replay
+                        || !self.operand_anchors.captured_reads.contains(value))
+                        && span.end <= end
+                        && self.cfg.operands.operand_name(*name).is_some_and(|n| {
+                            used.iter().any(|v| v == n) || self.ecma() && n == "super"
+                        })
+                })
+                .map(|(_, value, name)| {
+                    (
+                        *value,
+                        self.resolve_local(self.cfg.operands.operand_name(*name).unwrap_or("")),
+                    )
+                })
+                .collect();
         let statement = self.operand_statement()?;
         for (value, scoped) in selected {
+            self.operand_anchors.captured_reads.insert(value);
             let slot = self.operand_slot(&scoped)?;
+            // A same-block unknown entry-cell definition has no supported
+            // successful value to supply this actual source read. Preserve that
+            // native coverage evidence even when no origin query loads the body.
+            if self
+                .operand_anchors
+                .entry_cells
+                .get(&(statement.block, slot))
+                .is_some_and(Option::is_none)
+                && let Some(span) = self.cfg.operands.expressions[value.0 as usize].span
+            {
+                self.cfg.operands.diagnostics.push(OperandDiagnostic {
+                    span,
+                    kind: OperandDiagnosticKind::LocalWriteShape,
+                });
+            }
             self.cfg.operands.local_uses.push(LocalUseFact {
                 value,
                 slot,
@@ -141,6 +172,32 @@ impl CfgBuilder<'_> {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn ecma_initializer_scope(
+        &self,
+        root: Node<'_>,
+        class: Node<'_>,
+    ) -> HashMap<String, String> {
+        let first = self
+            .operand_anchors
+            .reads
+            .partition_point(|(span, _, _)| (span.start as usize) < root.start_byte());
+        let last = self
+            .operand_anchors
+            .reads
+            .partition_point(|(span, _, _)| (span.start as usize) < root.end_byte());
+        let mut scope = HashMap::new();
+        for (_, _, name) in &self.operand_anchors.reads[first..last] {
+            if let Some(name) = self.cfg.operands.operand_name(*name)
+                && !matches!(name, "this" | "super")
+            {
+                scope
+                    .entry(name.to_owned())
+                    .or_insert_with(|| format!("{name}#class-initializer:{}", class.start_byte()));
+            }
+        }
+        scope
     }
 
     pub(super) fn capture_local_writes(
@@ -163,7 +220,11 @@ impl CfgBuilder<'_> {
             let mut matches = candidates.iter().filter(|(target, _)| {
                 matches!(
                     target.kind(),
-                    "identifier" | "simple_identifier" | "variable_name" | "variable"
+                    "identifier"
+                        | "simple_identifier"
+                        | "variable_name"
+                        | "variable"
+                        | "shorthand_property_identifier_pattern"
                 ) && target
                     .utf8_text(source)
                     .ok()

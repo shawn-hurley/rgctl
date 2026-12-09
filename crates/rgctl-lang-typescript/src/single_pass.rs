@@ -224,7 +224,6 @@ pub fn extract_all_single_pass_in_repo(
     let dispatch = ts_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut array_prototype_exposed = false;
     let mut lexical_targets =
         rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
@@ -246,13 +245,8 @@ pub fn extract_all_single_pass_in_repo(
             }
             Visit::Pre(node, depth) => {
                 if depth > AST_MAX_DEPTH {
-                    array_prototype_exposed = true;
                     continue;
                 }
-                array_prototype_exposed |=
-                    rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
-                        node, source,
-                    );
 
                 lexical_targets.observe(node, source);
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
@@ -309,9 +303,12 @@ pub fn extract_all_single_pass_in_repo(
                         }
                     }
                     "class_declaration" | "abstract_class_declaration" | "class"
-                        if kind != "class"
-                            || (node.child_by_field_name("name").is_none()
-                                && rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source).is_some()) => {
+                        if node.kind() != "class"
+                            || rgctl_plugin_helpers::ecmascript::class_expression_name(
+                                node, source,
+                            )
+                            .is_some() =>
+                    {
                         let mut sym = plugin.extract_class(node, source, &file_path_str)?;
                         sym.visibility = exported_visibility(node);
                         let name = sym.name.clone();
@@ -625,6 +622,7 @@ pub fn extract_all_single_pass_in_repo(
     );
 
     let mut result = ExtractAllResult::from_parts(ctx.symbols, relations);
+    rgctl_plugin_helpers::ecmascript::fold_inline_export_bindings(&mut result.symbols);
     result.file_namespace = rgctl_plugin_helpers::qualified_names::qualify_file_in_module(
         file_path,
         logical_path.unwrap_or(file_path),
@@ -645,77 +643,50 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.relations,
         &values,
     );
-    let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
-    let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+    result
+        .symbols
+        .extend(rgctl_plugin_helpers::ecmascript_host::extract(
+            root,
+            source,
+            &file_path.to_string_lossy(),
+            "typescript",
+        ));
+    let selections = rgctl_plugin_helpers::ecmascript_calls::CallSelections::new(
+        root,
+        source,
         &result.symbols,
+        &values,
+        file_path,
+        "typescript",
+    );
+    let mut selected_calls = Vec::new();
+    selections.module_invocations(&mut selected_calls);
+    selections.property_invocations(&mut selected_calls);
+    for (node, range) in constructor_sites {
+        selections.annotate(node, &mut result.relations[range], &mut selected_calls);
+    }
+    let contracts = crate::member_contracts::CallContracts::new(
+        &result.symbols,
+        root,
+        source,
         result
             .file_namespace
             .as_deref()
             .unwrap_or_default()
             .to_owned(),
-        array_prototype_exposed,
     );
-    let mut standard_callbacks = Vec::new();
-    for (node, range) in constructor_sites {
-        crate::semantics::annotate_import_call(
+    let namespace_calls = crate::semantics::NamespaceCalls::new(&result.symbols);
+    for (node, range) in import_call_sites {
+        namespace_calls.annotate(node, source, &values, &mut result.relations[range.clone()]);
+        contracts.annotate(
             node,
             source,
-            &import_index,
-            &values,
-            &mut result.relations[range],
-        );
-    }
-    if !import_call_sites.is_empty() {
-        let contracts = crate::member_contracts::CallContracts::new(
-            &result.symbols,
-            root,
-            source,
-            result
-                .file_namespace
-                .as_deref()
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        let receivers = rgctl_plugin_helpers::ecmascript_receivers::ReceiverTargets::new(
-            root,
-            source,
             &result.symbols,
             &values,
+            &mut result.relations[range.clone()],
         );
-        let namespace_calls = crate::semantics::NamespaceCalls::new(&result.symbols);
-        for (node, range) in import_call_sites {
-            if node
-                .child_by_field_name("function")
-                .and_then(|member| member.child_by_field_name("object"))
-                .is_some_and(|object| object.kind() == "identifier")
-            {
-                receivers.annotate(node, source, &values, &mut result.relations[range.clone()]);
-            }
-            namespace_calls.annotate(node, source, &values, &mut result.relations[range.clone()]);
-            crate::semantics::annotate_import_call(
-                node,
-                source,
-                &import_index,
-                &values,
-                &mut result.relations[range.clone()],
-            );
-            contracts.annotate(
-                node,
-                source,
-                &result.symbols,
-                &values,
-                &mut result.relations[range.clone()],
-            );
-            standard_calls.annotate(
-                node,
-                source,
-                &values,
-                &import_index,
-                &mut result.relations[range],
-                &mut standard_callbacks,
-            );
-        }
+        selections.annotate(node, &mut result.relations[range], &mut selected_calls);
     }
-    result.relations.extend(standard_callbacks);
+    result.relations.extend(selected_calls);
     Ok(result)
 }

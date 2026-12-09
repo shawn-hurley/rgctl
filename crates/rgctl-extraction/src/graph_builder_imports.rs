@@ -11,9 +11,10 @@ pub(super) struct GoFileImports {
 #[derive(Clone)]
 pub(super) struct RegisteredImport {
     pub(super) default_go_name: bool,
-    id: Uuid,
-    fact: ImportBinding,
-    language: Option<Box<str>>,
+    pub(super) id: Uuid,
+    pub(super) fact: ImportBinding,
+    pub(super) language: Option<Box<str>>,
+    pub(super) commonjs: bool,
 }
 
 pub(super) struct PythonModuleMember {
@@ -97,7 +98,9 @@ impl GraphBuilder {
         if let Some(binding) = &symbol.import_binding
             && let Some(start) = symbol.start_byte
         {
-            self.import_binding_nodes.insert(id);
+            if symbol.symbol_type == SymbolType::Import {
+                self.import_binding_nodes.insert(id);
+            }
             let file = self.intern_file(&symbol.location.file);
             self.source_imports.entry(file).or_default().insert(
                 start,
@@ -111,6 +114,7 @@ impl GraphBuilder {
                     id,
                     fact: binding.as_ref().clone(),
                     language: symbol.language_str().map(Into::into),
+                    commonjs: binding.commonjs,
                 },
             );
             if binding.exported {
@@ -123,7 +127,9 @@ impl GraphBuilder {
                 if !exports.contains(&start) {
                     exports.push(start);
                 }
-            } else if matches!(symbol.language_str(), Some("javascript" | "typescript")) {
+            } else if matches!(symbol.language_str(), Some("javascript" | "typescript"))
+                && binding.scope_owner.is_none()
+            {
                 self.ecmascript_local_imports
                     .entry(file)
                     .or_default()
@@ -230,7 +236,7 @@ impl GraphBuilder {
                 .or_default()
                 .push(node.id);
         }
-        if symbol.import_binding.is_some()
+        if (symbol.symbol_type == SymbolType::Import && symbol.import_binding.is_some())
             || !matches!(
                 node.node_type,
                 NodeType::Function
@@ -312,8 +318,8 @@ impl GraphBuilder {
         }
     }
 
-    pub(super) fn puppet_class_owns(&self, id: Uuid, relation: &Relation) -> bool {
-        self.puppet_class_spans.get(&id).is_some_and(|span| {
+    pub(super) fn source_owner_owns(&self, id: Uuid, relation: &Relation) -> bool {
+        self.source_owner_spans.get(&id).is_some_and(|span| {
             self.lookup_file_id(&relation.location.file) == Some(span.file)
                 && span.start <= (relation.location.start_line, relation.location.start_column)
                 && (relation.location.end_line, relation.location.end_column) <= span.end
@@ -1013,6 +1019,8 @@ impl GraphBuilder {
         }
         self.index_cpp_import_visibility();
         self.index_rust_module_owners();
+        self.prepare_ecmascript_import_files();
+        self.prepare_ecmascript_exports();
         let mut files: Vec<_> = self.source_imports.keys().copied().collect();
         files.sort_by(|a, b| {
             self.interned_files[*a as usize].cmp(&self.interned_files[*b as usize])
@@ -1141,6 +1149,13 @@ impl GraphBuilder {
         callable: bool,
         proof: Option<&Relation>,
     ) -> Option<Uuid> {
+        if matches!(
+            initial.language.as_deref(),
+            Some("javascript" | "typescript")
+        ) {
+            return self
+                .resolve_ecmascript_import_destination(anchor, initial, member, callable, proof);
+        }
         const MAX_IMPORT_CHAIN_STEPS: usize = 2048;
         let mut pending = vec![(anchor.to_owned(), initial, member.map(str::to_owned))];
         let mut visited = FxHashSet::default();
@@ -1307,6 +1322,80 @@ impl GraphBuilder {
             }
         }
         resolved
+    }
+
+    fn resolve_ecmascript_import_destination(
+        &self,
+        anchor: &str,
+        binding: &RegisteredImport,
+        mut member: Option<&str>,
+        callable: bool,
+        proof: Option<&Relation>,
+    ) -> Option<Uuid> {
+        use super::ecmascript_exports::{ExportResolution, ExportValue};
+        let mut value = self.ecmascript_binding_value(anchor, binding, callable)?;
+        loop {
+            match value {
+                ExportValue::Namespace(file) => {
+                    let Some(suffix) = member else {
+                        if callable && binding.commonjs {
+                            if let ExportResolution::Unique(next @ ExportValue::Local { .. }) =
+                                self.ecmascript_exports.get(file, "default", true)
+                            {
+                                value = next;
+                                continue;
+                            }
+                        }
+                        return (!callable)
+                            .then(|| {
+                                self.file_nodes
+                                    .get(self.interned_files[file as usize].as_ref())
+                                    .copied()
+                            })
+                            .flatten();
+                    };
+                    let (name, rest) = suffix
+                        .split_once('.')
+                        .map_or((suffix, None), |(name, rest)| (name, Some(rest)));
+                    let ExportResolution::Unique(next) =
+                        self.ecmascript_exports.get(file, name, callable)
+                    else {
+                        return None;
+                    };
+                    value = next;
+                    member = rest;
+                }
+                ExportValue::Local { file, name } => {
+                    let imported = append_import_member(&name, member, binding.language.as_deref());
+                    let bare = member.is_none();
+                    let canonical = self
+                        .import_file_modules
+                        .get(&file)
+                        .map(|module| format!("{module}.{imported}"));
+                    let ids = canonical
+                        .as_deref()
+                        .and_then(|name| self.symbols_by_qualified.get(name))
+                        .map(SmallVec::as_slice)
+                        .or_else(|| {
+                            self.import_callable_names
+                                .get(&file)
+                                .and_then(|names| names.get(&imported))
+                                .map(Vec::as_slice)
+                        })?;
+                    return self.unique_import_target(
+                        ids,
+                        ImportTargetQuery {
+                            language: binding.language.as_deref(),
+                            callable,
+                            proof,
+                            bare,
+                            source: anchor,
+                            arity: binding.fact.arity,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn resolve_exact_fallback(&self, name: &str, relation: &Relation) -> Option<Uuid> {
@@ -1801,7 +1890,53 @@ impl GraphBuilder {
         result
     }
 
-    fn import_target_files(&self, anchor: &str, binding: &RegisteredImport) -> SmallVec<[u32; 2]> {
+    fn prepare_ecmascript_import_files(&mut self) {
+        let mut resolver = super::ecmascript_module_resolution::EcmaModuleResolver::default();
+        let mut resolved = FxHashMap::default();
+        for (&file, imports) in &self.source_imports {
+            let anchor = self.interned_files[file as usize].as_ref();
+            for binding in imports
+                .values()
+                .filter(|b| matches!(b.language.as_deref(), Some("javascript" | "typescript")))
+            {
+                let target = if let Some(path) = binding.fact.target_file.as_deref() {
+                    Some(normalize_file_key(path))
+                } else {
+                    binding.fact.module.as_deref().and_then(|module| {
+                        resolver.resolve(
+                            anchor,
+                            module,
+                            binding.commonjs,
+                            binding.language.as_deref() == Some("typescript"),
+                            &|path| self.import_paths.contains_key(path) && !path.ends_with('/'),
+                        )
+                    })
+                };
+                let files = target
+                    .and_then(|path| self.import_paths.get(&path))
+                    .map(|ids| ids.iter().copied().collect())
+                    .unwrap_or_default();
+                resolved.insert(binding.id, files);
+            }
+        }
+        self.ecmascript_import_files = resolved;
+    }
+
+    pub(super) fn import_target_files(
+        &self,
+        anchor: &str,
+        binding: &RegisteredImport,
+    ) -> SmallVec<[u32; 2]> {
+        if matches!(
+            binding.language.as_deref(),
+            Some("javascript" | "typescript")
+        ) {
+            return self
+                .ecmascript_import_files
+                .get(&binding.id)
+                .cloned()
+                .unwrap_or_default();
+        }
         let fact = &binding.fact;
         let lang = binding.language.as_deref().unwrap_or("");
         let mut paths = SmallVec::<[String; 2]>::new();

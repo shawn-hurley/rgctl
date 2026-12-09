@@ -2,7 +2,46 @@
 use super::*;
 use rgctl_plugin_api::CallBinding;
 
+pub(super) fn is_source_constructor(relation: &Relation) -> bool {
+    relation.relation_type == RelationType::Instantiates
+        && relation.is_exact_callable_resolution()
+        && relation.to_identity_discriminator_str().is_some()
+        && matches!(relation.language_str(), Some("javascript" | "typescript"))
+}
+
 impl GraphBuilder {
+    /// Constructor capability was established from a declaration's CST. Resolve
+    /// that exact file-local value, without inventing a Class for a Function.
+    pub(super) fn resolve_source_constructor(
+        &self,
+        name: &str,
+        relation: &Relation,
+    ) -> Option<Uuid> {
+        let discriminator = relation.to_identity_discriminator_str()?;
+        let key = if discriminator.is_empty() {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(format!("{name}\u{1f}{discriminator}"))
+        };
+        let mut selected = None;
+        for kind in [NodeType::Function, NodeType::Class] {
+            if let Some(id) = self
+                .exact_symbol(&key, &relation.location.file, Some(kind))
+                .filter(|id| {
+                    !self.external_stub_ids.contains(id)
+                        && !self.declaration_ids.contains(id)
+                        && self.call_language_compatible(id, relation)
+                })
+            {
+                if selected.is_some_and(|prior| prior != id) {
+                    return None;
+                }
+                selected = Some(id);
+            }
+        }
+        selected
+    }
+
     pub(super) fn call_language_compatible(&self, id: &Uuid, relation: &Relation) -> bool {
         let actual = self
             .symbol_files
@@ -129,6 +168,24 @@ impl GraphBuilder {
     }
 
     fn resolve_qualified_call_family(&self, name: &str, relation: &Relation) -> Option<Uuid> {
+        // Anonymous source bodies deliberately have no global basename index.
+        // A language-selected lexical reference may use its exact file-local
+        // identity, including callbacks whose full span exceeds compact lengths.
+        if relation.lexical_callable_target
+            && rgctl_plugin_helpers::qualified_names::is_anonymous_callable(name)
+        {
+            let key = relation
+                .to_identity_discriminator_str()
+                .filter(|identity| !identity.is_empty())
+                .map(|identity| format!("{name}\u{1f}{identity}"));
+            return self
+                .exact_symbol(
+                    key.as_deref().unwrap_or(name),
+                    &relation.location.file,
+                    Some(NodeType::Function),
+                )
+                .filter(|id| self.call_candidate_eligible(id, relation));
+        }
         self.symbols_by_qualified
             .get(name)
             .and_then(|ids| self.resolve_call_family(ids, relation, false, false))

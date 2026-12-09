@@ -60,6 +60,14 @@ pub struct InvocationTarget {
     pub receiver: ReceiverSupply,
 }
 
+/// Query-local derived actuals; native source call-site operands stay intact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct AdaptedInvocation {
+    pub(crate) arguments: Vec<(ValueRef, bool)>,
+    pub(crate) receiver: Option<ValueRef>,
+    pub(crate) constructed: bool,
+}
+
 /// Implicit values introduced by language-level binding rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImplicitValue {
@@ -252,7 +260,25 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> CallBindings<'a, C> {
     /// This does not assert that `target.callee` was selected by extraction or
     /// that a structural callable edge establishes this particular call site.
     pub fn bind_invocation(&mut self, target: InvocationTarget) -> Result<CallBinding> {
-        if let Some(&binding) = self.bindings.get(&target) {
+        self.bind_selected_invocation(target, None)
+    }
+
+    pub(crate) fn bind_adapted_invocation(
+        &mut self,
+        target: InvocationTarget,
+        actuals: &AdaptedInvocation,
+    ) -> Result<CallBinding> {
+        self.bind_selected_invocation(target, Some(actuals))
+    }
+
+    fn bind_selected_invocation(
+        &mut self,
+        target: InvocationTarget,
+        adapted: Option<&AdaptedInvocation>,
+    ) -> Result<CallBinding> {
+        if adapted.is_none()
+            && let Some(&binding) = self.bindings.get(&target)
+        {
             return Ok(binding);
         }
         let start = u32_index(self.transfers.len())?;
@@ -301,6 +327,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> CallBindings<'a, C> {
                     None
                 };
                 let mut binder = Binder {
+                    adapted,
                     target,
                     bound_receiver,
                     caller: caller_facts,
@@ -331,7 +358,9 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> CallBindings<'a, C> {
                 len: u32_index(self.diagnostics.len())? - diagnostic_start,
             },
         };
-        self.bindings.insert(target, binding);
+        if adapted.is_none() {
+            self.bindings.insert(target, binding);
+        }
         Ok(binding)
     }
 }
@@ -348,6 +377,7 @@ fn ecma(language: OperandLanguage) -> bool {
 }
 
 struct Binder<'a> {
+    adapted: Option<&'a AdaptedInvocation>,
     target: InvocationTarget,
     bound_receiver: Option<ValueRef>,
     caller: &'a FunctionOperands,
@@ -434,6 +464,35 @@ impl Binder<'_> {
             self.record_binding_diagnostic(BindingDiagnostic::InvalidOperand);
             return Ok(());
         };
+        let actuals: Vec<_> = if let Some(adapted) = self.adapted {
+            adapted
+                .arguments
+                .iter()
+                .map(|&(value, defined)| {
+                    (
+                        ArgumentKind::Positional,
+                        BindingSource::Expression(value),
+                        defined,
+                    )
+                })
+                .collect()
+        } else {
+            arguments
+                .iter()
+                .filter_map(|arg| {
+                    self.actual(arg.value).map(|source| {
+                        (
+                            arg.kind,
+                            source,
+                            definitely_defined(self.caller, arg.value, 0),
+                        )
+                    })
+                })
+                .collect()
+        };
+        if self.adapted.is_none() && actuals.len() != arguments.len() {
+            self.record_binding_diagnostic(BindingDiagnostic::InvalidOperand);
+        }
         let mut assigned = vec![false; self.callee.formals.len()];
         let mut positional = Vec::new();
         let mut keywords = HashMap::new();
@@ -473,30 +532,39 @@ impl Binder<'_> {
             receiver = positional.first().map(|&(_, index)| index).or(rest);
             positional.retain(|&(_, index)| Some(index) != receiver);
         }
-        let mut skip_first =
-            self.target.receiver == ReceiverSupply::FirstArgument && !arguments.is_empty();
+        let mut skip_first = self.adapted.is_none()
+            && self.target.receiver == ReceiverSupply::FirstArgument
+            && !arguments.is_empty();
         if let Some(formal) = receiver {
             let kind = if receiver_in_rest {
                 TransferKind::RestElement { index: 0 }
             } else {
                 TransferKind::ReceiverToFormal
             };
-            let source = match self.target.receiver {
-                ReceiverSupply::None => None,
-                ReceiverSupply::Member => self.call.receiver.and_then(|value| self.actual(value)),
-                ReceiverSupply::FirstArgument => {
-                    if let Some(argument) = arguments
-                        .first()
-                        .filter(|a| a.kind == ArgumentKind::Positional)
-                    {
-                        skip_first = true;
-                        self.actual(argument.value)
-                    } else {
-                        None
+            let source = if let Some(adapted) = self.adapted {
+                adapted.receiver.map(BindingSource::Expression)
+            } else {
+                match self.target.receiver {
+                    ReceiverSupply::None => None,
+                    ReceiverSupply::Member => {
+                        self.call.receiver.and_then(|value| self.actual(value))
+                    }
+                    ReceiverSupply::FirstArgument => {
+                        if let Some(argument) = arguments
+                            .first()
+                            .filter(|a| a.kind == ArgumentKind::Positional)
+                        {
+                            skip_first = true;
+                            self.actual(argument.value)
+                        } else {
+                            None
+                        }
+                    }
+                    ReceiverSupply::Constructed => self.actual(self.call.result),
+                    ReceiverSupply::BoundValue(_) => {
+                        self.bound_receiver.map(BindingSource::Expression)
                     }
                 }
-                ReceiverSupply::Constructed => self.actual(self.call.result),
-                ReceiverSupply::BoundValue(_) => self.bound_receiver.map(BindingSource::Expression),
             };
             if self.callee.receiver_convention == ReceiverConvention::PythonClassDescriptor {
                 self.record_binding_diagnostic(BindingDiagnostic::ClassReceiver);
@@ -522,23 +590,19 @@ impl Binder<'_> {
             .iter()
             .any(|d| d.kind == OperandDiagnosticKind::ParameterPattern);
         let mut uncertain_keywords = false;
-        for (argument_index, argument) in arguments.iter().enumerate() {
+        for (argument_index, &(argument_kind, source, defined)) in actuals.iter().enumerate() {
             if self.limited {
                 break;
             }
             if skip_first && argument_index == 0 {
                 continue;
             }
-            let Some(source) = self.actual(argument.value) else {
-                self.record_binding_diagnostic(BindingDiagnostic::InvalidOperand);
-                continue;
-            };
             let remaining = if self.callee.language == OperandLanguage::Bash {
                 positional.partition_point(|&(position, _)| (position as usize) < cursor)
             } else {
                 cursor
             };
-            match argument.kind {
+            match argument_kind {
                 ArgumentKind::Positional
                     if self.callee.language == OperandLanguage::Bash && !uncertain_positions =>
                 {
@@ -576,9 +640,7 @@ impl Binder<'_> {
                         }
                         self.emit(source, formal, TransferKind::ActualToFormal);
                         assigned[formal] = true;
-                        if ecma(self.callee.language)
-                            && !definitely_defined(self.caller, argument.value, 0)
-                        {
+                        if ecma(self.callee.language) && !defined {
                             self.default(formal, true);
                         }
                         cursor += 1;
@@ -697,7 +759,9 @@ impl Binder<'_> {
         if self.limited {
             return Ok(());
         }
-        if self.target.receiver == ReceiverSupply::Constructed {
+        if self.target.receiver == ReceiverSupply::Constructed
+            || self.adapted.is_some_and(|a| a.constructed)
+        {
             if !ecma(self.callee.language) {
                 return Ok(());
             }
@@ -791,7 +855,11 @@ impl Binder<'_> {
     }
 }
 
-fn definitely_defined(facts: &FunctionOperands, value: ExpressionId, depth: usize) -> bool {
+pub(crate) fn definitely_defined(
+    facts: &FunctionOperands,
+    value: ExpressionId,
+    depth: usize,
+) -> bool {
     if depth > 64 {
         return false;
     }

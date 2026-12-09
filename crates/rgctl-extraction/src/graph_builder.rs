@@ -19,6 +19,10 @@ use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
+#[path = "graph_builder_ecmascript_exports.rs"]
+mod ecmascript_exports;
+#[path = "ecmascript_module_resolution.rs"]
+mod ecmascript_module_resolution;
 #[path = "graph_builder_imports.rs"]
 mod imports;
 use imports::{PythonModuleMember, RegisteredImport};
@@ -312,6 +316,8 @@ pub struct GraphBuilder {
     rust_modules: imports::RustModuleIndex,
     export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     ecmascript_local_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
+    ecmascript_exports: ecmascript_exports::EcmaExportIndex,
+    ecmascript_import_files: FxHashMap<Uuid, SmallVec<[u32; 2]>>,
     import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
     /// A Go import path can name a package independently of its final path segment.
     go_import_package_names: FxHashMap<Box<str>, FxHashSet<Box<str>>>,
@@ -326,7 +332,7 @@ pub struct GraphBuilder {
     import_private_cpp_ids: FxHashSet<Uuid>,
     cpp_include_paths: FxHashMap<u32, FxHashSet<String>>,
     cpp_visible_headers: FxHashMap<u32, FxHashSet<u32>>,
-    puppet_class_spans: FxHashMap<Uuid, SourceOwnerSpan>,
+    source_owner_spans: FxHashMap<Uuid, SourceOwnerSpan>,
     import_declaration_links: FxHashSet<(Uuid, Uuid)>,
     /// External stub node UUIDs (`O(1)` membership test in `park_relation_if_needed`).
     external_stub_ids: FxHashSet<Uuid>,
@@ -1306,8 +1312,11 @@ impl GraphBuilder {
         {
             self.import_callable_arities.insert(id, (arity, arity));
         }
-        if node_type == NodeType::PuppetClass {
-            self.puppet_class_spans.insert(
+        if node_type == NodeType::PuppetClass
+            || node_type == NodeType::Class
+                && matches!(symbol.language_str(), Some("javascript" | "typescript"))
+        {
+            self.source_owner_spans.insert(
                 id,
                 SourceOwnerSpan {
                     file: file_intern,
@@ -2016,6 +2025,27 @@ impl GraphBuilder {
         self.prepare_dispatch();
     }
 
+    fn resolve_ecmascript_source_owner(&self, relation: &Relation) -> Option<Uuid> {
+        if !matches!(relation.language_str(), Some("javascript" | "typescript")) {
+            return None;
+        }
+        if relation.from == relation.location.file
+            && relation.from_identity_discriminator_str().is_none()
+        {
+            return self.lookup_file_node(&relation.from, &relation.location.file);
+        }
+        let file = self.lookup_file_id(&relation.location.file)?;
+        let key = match relation
+            .from_identity_discriminator_str()
+            .filter(|identity| !identity.is_empty())
+        {
+            Some(identity) => Cow::Owned(format!("{}\u{1f}{identity}", relation.from)),
+            None => Cow::Borrowed(relation.from.as_str()),
+        };
+        self.get_symbol_id(file, &key, NodeType::Class)
+            .filter(|id| self.source_owner_owns(*id, relation))
+    }
+
     fn resolve_from_endpoint_readonly(&self, relation: &Relation, is_calls: bool) -> Option<Uuid> {
         if let Some(offset) = relation
             .call_signature
@@ -2034,9 +2064,12 @@ impl GraphBuilder {
                     Some(NodeType::PuppetClass),
                     None,
                 )
-                .filter(|id| self.puppet_class_owns(*id, relation))
+                .filter(|id| self.source_owner_owns(*id, relation))
         {
             return Some(class);
+        }
+        if let Some(owner) = self.resolve_ecmascript_source_owner(relation) {
+            return Some(owner);
         }
         let expected_callable = is_calls.then_some(NodeType::Function);
         let exact_from = relation.from_identity_discriminator_str();
@@ -2069,7 +2102,13 @@ impl GraphBuilder {
                 .get(&relation.from)
                 .and_then(|ids| self.unique_typed(ids, expected_callable));
         }
-        if from_id.is_none() && exact_from.is_none() && !is_calls {
+        if from_id.is_none()
+            && exact_from.is_none()
+            && (!is_calls
+                || relation.standard_call.is_some()
+                    && relation.from == relation.location.file
+                    && matches!(relation.language_str(), Some("javascript" | "typescript")))
+        {
             from_id = self.lookup_file_node(&relation.from, &relation.location.file);
         }
         from_id
@@ -2107,18 +2146,39 @@ impl GraphBuilder {
         relation: &Relation,
         scratch: &mut Pass2WorkerScratch,
     ) -> NonInheritancePlan {
+        if let Some(call) = relation.standard_call.as_deref()
+            && matches!(
+                (relation.relation_type, call.role),
+                (
+                    RelationType::Calls,
+                    rgctl_plugin_api::StandardCallRole::Invocation
+                ) | (
+                    RelationType::Instantiates,
+                    rgctl_plugin_api::StandardCallRole::Construction
+                ) | (
+                    RelationType::Uses,
+                    rgctl_plugin_api::StandardCallRole::Reference
+                ) | (
+                    RelationType::Calls,
+                    rgctl_plugin_api::StandardCallRole::BuiltinCallback { .. }
+                )
+            )
+        {
+            return NonInheritancePlan::Standard {
+                from_id: self.resolve_from_endpoint_readonly(relation, true),
+                to_id: self
+                    .standard_callables
+                    .get(&match call.role {
+                        rgctl_plugin_api::StandardCallRole::BuiltinCallback { target } => target,
+                        _ => call.callable,
+                    })
+                    .copied(),
+                to_type_hint: None,
+                to_qualified_hint: None,
+                signature_call: false,
+            };
+        }
         if relation.relation_type == RelationType::Calls {
-            if let Some(call) = relation.standard_call.as_deref()
-                && call.role == rgctl_plugin_api::StandardCallRole::Invocation
-            {
-                return NonInheritancePlan::Standard {
-                    from_id: self.resolve_from_endpoint_readonly(relation, true),
-                    to_id: self.standard_callables.get(&call.callable).copied(),
-                    to_type_hint: None,
-                    to_qualified_hint: None,
-                    signature_call: false,
-                };
-            }
             if relation.import_call.is_some() && !relation.indirect_call {
                 return self.resolve_import_plan(relation);
             }
@@ -2234,7 +2294,9 @@ impl GraphBuilder {
             && explicit_to.is_none()
             && relation.call_signature.is_none();
 
-        let mut scoped = if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
+        let mut scoped = if calls::is_source_constructor(relation) && !relation.indirect_call {
+            Some(self.resolve_source_constructor(target, relation))
+        } else if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
             self.resolve_dispatch_call(relation)
         } else if let Some(identity) =
             explicit_to.filter(|_| !is_calls && relation.relation_type == RelationType::Defines)
@@ -2642,7 +2704,13 @@ impl GraphBuilder {
                 .get(&relation.from)
                 .and_then(|ids| self.unique_typed(ids, from_expected_callable));
         }
-        if from_id.is_none() && exact_from.is_none() && !is_calls {
+        if from_id.is_none()
+            && exact_from.is_none()
+            && (!is_calls
+                || relation.standard_call.is_some()
+                    && relation.from == relation.location.file
+                    && matches!(relation.language_str(), Some("javascript" | "typescript")))
+        {
             from_id = self.lookup_file_node(&relation.from, &relation.location.file);
         }
 
@@ -2656,9 +2724,13 @@ impl GraphBuilder {
                     Some(NodeType::PuppetClass),
                     None,
                 )
-                .filter(|id| self.puppet_class_owns(*id, relation))
+                .filter(|id| self.source_owner_owns(*id, relation))
         {
             from_id = Some(class);
+        }
+
+        if let Some(owner) = self.resolve_ecmascript_source_owner(relation) {
+            from_id = Some(owner);
         }
 
         let (to_type_hint, to_qualified_hint) = self.enrich_go_type_hints(relation);
@@ -2673,7 +2745,9 @@ impl GraphBuilder {
         let unresolved_generic = relation.explicit_generic_arity_val().is_some()
             && explicit_to.is_none()
             && relation.call_signature.is_none();
-        let mut scoped = if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
+        let mut scoped = if calls::is_source_constructor(relation) && !relation.indirect_call {
+            Some(self.resolve_source_constructor(target, relation))
+        } else if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
             self.resolve_dispatch_call(relation)
         } else if let Some(identity) =
             explicit_to.filter(|_| !is_calls && relation.relation_type == RelationType::Defines)
@@ -4301,22 +4375,49 @@ pub(crate) fn overload_disc_for_symbol(symbol: &Symbol) -> u64 {
 }
 
 fn canonical_symbol_name(symbol: &Symbol) -> &str {
-    symbol
-        .import_binding
-        .as_ref()
-        .map_or(symbol.name.as_str(), |binding| binding.local.as_ref())
+    // ECMAScript callback display coordinates select the CST body, but must
+    // not participate in the canonical graph ID. Extraction versioning covers
+    // the one-time migration to lexical owner/sibling identity.
+    if symbol.qualified_name.as_deref() == Some("anonymous")
+        && symbol.qualified_name_origin == rgctl_plugin_api::QualifiedNameOrigin::Lexical
+        && symbol.identity_discriminator_str().is_some()
+        && rgctl_plugin_helpers::qualified_names::is_anonymous_callable(&symbol.name)
+    {
+        return "anonymous";
+    }
+    if symbol.symbol_type == SymbolType::Import
+        || symbol
+            .import_binding
+            .as_ref()
+            .is_some_and(|binding| !binding.exported)
+    {
+        symbol
+            .import_binding
+            .as_ref()
+            .map_or(symbol.name.as_str(), |binding| binding.local.as_ref())
+    } else {
+        symbol.name.as_str()
+    }
 }
 
 fn canonical_symbol_qualified_name<'a>(
     symbol: &'a Symbol,
     qn_override: Option<&'a str>,
 ) -> Option<&'a str> {
-    symbol
-        .import_binding
-        .as_ref()
-        .map(|binding| binding.target.as_ref())
-        .or(qn_override)
-        .or(symbol.qualified_name.as_deref())
+    (symbol.symbol_type == SymbolType::Import
+        || symbol
+            .import_binding
+            .as_ref()
+            .is_some_and(|binding| !binding.exported))
+    .then(|| {
+        symbol
+            .import_binding
+            .as_ref()
+            .map(|binding| binding.target.as_ref())
+    })
+    .flatten()
+    .or(qn_override)
+    .or(symbol.qualified_name.as_deref())
 }
 
 /// Construct the canonical [`Node`] for `symbol` (shared between parallel extract workers and
@@ -4972,6 +5073,9 @@ fn visibility_from_token(token: &str) -> Option<rgctl_plugin_api::SymbolVisibili
 }
 
 fn relation_allows_external_stub(relation: &Relation) -> bool {
+    if calls::is_source_constructor(relation) {
+        return false;
+    }
     match relation.relation_type {
         RelationType::Instantiates
         | RelationType::DependsOn

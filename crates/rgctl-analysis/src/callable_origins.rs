@@ -37,12 +37,80 @@ pub(super) struct CallableState {
     values: HashMap<OriginId, HashSet<CallableValue>>,
     origin_values: HashMap<OriginId, Vec<ValueRef>>,
     invocations: HashMap<ValueRef, Vec<CallRef>>,
-    binds: HashMap<ValueRef, Vec<CallRef>>,
     calls: HashMap<ValueRef, Vec<CallRef>>,
     evidence: HashSet<ReceiverTarget>,
+    pub(super) opaque_argument_origins: HashSet<OriginId>,
+    pub(super) opaque_argument_targets: HashSet<InvocationTarget>,
     count: usize,
 }
 impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
+    pub(super) fn register_standard_callable_values(&mut self, function: Uuid) {
+        let Some(cfg) = self.icfg.get_cfg(function) else {
+            return;
+        };
+        if !matches!(
+            cfg.operands.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) {
+            return;
+        }
+        if cfg.operands.standard_callable_values.len() > self.limits.max_facts {
+            self.limit();
+            return;
+        }
+        let mut values = crate::hash_maps::FxHashMap::default();
+        for fact in &cfg.operands.standard_callable_values {
+            if !self.step() {
+                return;
+            }
+            let value = ValueRef {
+                function,
+                expression: fact.expression,
+            };
+            if (fact.expression.0 as usize) >= cfg.operands.expressions.len() {
+                self.diagnostic(OriginDiagnostic::InvalidValue(value));
+                continue;
+            }
+            values
+                .entry(fact.expression)
+                .and_modify(|known| {
+                    if *known != Some(fact.callable) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(fact.callable));
+        }
+        let mut values: Vec<_> = values.into_iter().collect();
+        values.sort_by_key(|(expression, _)| expression.0);
+        for (expression, api) in values {
+            if !self.step() {
+                break;
+            }
+            let value = ValueRef {
+                function,
+                expression,
+            };
+            let Some(api) = api else {
+                self.diagnostic(OriginDiagnostic::InvalidValue(value));
+                continue;
+            };
+            if let Some(callee) = self.icfg.call_graph().standard_callable_id(api) {
+                // The exact callee operand is already proven intrinsic even if
+                // its origin is processed later than its receiver. Suppress only
+                // the competing unknown-method convention at these real sites.
+                for call in self
+                    .callables
+                    .invocations
+                    .get(&value)
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    self.select_native_intrinsic_site(call);
+                }
+                self.callable_value(value, callee, ReceiverSupply::None);
+            }
+        }
+    }
     pub(super) fn callable_candidate(&mut self, candidate: CallableCandidate) {
         self.load(candidate.value.function);
         if !self.valid(candidate.value) {
@@ -74,7 +142,12 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             self.callable_value(candidate.value, candidate.callee, candidate.receiver);
         }
     }
-    fn callable_value(&mut self, value: ValueRef, callee: Uuid, receiver: ReceiverSupply) {
+    pub(super) fn callable_value(
+        &mut self,
+        value: ValueRef,
+        callee: Uuid,
+        receiver: ReceiverSupply,
+    ) {
         if self.limited {
             return;
         }
@@ -221,20 +294,28 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 OperandLanguage::JavaScript | OperandLanguage::TypeScript
             ) && let ExpressionKind::Member(name) = callee_expr.kind
                 && let Some(receiver) = call.receiver
+                && let Some(name) = cfg.operands.operand_name(name)
             {
-                let value = ValueRef {
-                    function,
-                    expression: receiver,
-                };
-                match cfg.operands.operand_name(name) {
-                    Some("bind") => self.callables.binds.entry(value).or_default().push(site),
-                    Some("call" | "apply") => {
-                        self.callables.calls.entry(value).or_default().push(site)
-                    }
-                    _ => {}
-                }
+                self.register_unknown_adapter(
+                    ValueRef {
+                        function,
+                        expression: receiver,
+                    },
+                    site,
+                    name,
+                );
             }
         }
+    }
+    pub(super) fn function_value_origin(&self, origin: OriginId) -> bool {
+        self.callables.values.get(&origin).is_some_and(|values| {
+            values.iter().any(|binding| {
+                self.icfg
+                    .call_graph()
+                    .id_to_index
+                    .contains_key(&binding.callee)
+            })
+        })
     }
     pub(super) fn callable_fact(&mut self, value: ValueRef, origin: OriginId) {
         if let Some(type_id) = self.output.seeds[origin.0 as usize].type_id {
@@ -261,6 +342,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .collect();
         bindings.sort_by_key(|b| (b.callee, receiver_key(b.receiver)));
         for binding in bindings {
+            self.standard_callback_value(value, binding);
             if !self.step() {
                 return;
             }
@@ -271,7 +353,35 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 .cloned()
                 .unwrap_or_default()
             {
-                self.callable_target(call, binding, origin, binding.receiver);
+                // An unbound ECMAScript function value acquires this from
+                // the actual native Reference used to invoke it. An arrow has
+                // no receiver formal and keeps its lexical environment.
+                let receiver = if binding.receiver == ReceiverSupply::None {
+                    self.icfg
+                        .get_cfg(call.caller)
+                        .filter(|cfg| {
+                            matches!(
+                                cfg.operands.language,
+                                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+                            )
+                        })
+                        .and_then(|cfg| cfg.operands.calls.get(call.site.0 as usize))
+                        .map(|site| {
+                            if site.kind == InvocationKind::Construction {
+                                ReceiverSupply::Constructed
+                            } else if site.receiver.is_some() {
+                                ReceiverSupply::Member
+                            } else {
+                                ReceiverSupply::None
+                            }
+                        })
+                        .unwrap_or(binding.receiver)
+                } else {
+                    binding.receiver
+                };
+                if !self.adapt_bound_call(call, binding, origin) {
+                    self.callable_target(call, binding, origin, receiver);
+                }
             }
             for call in self
                 .callables
@@ -280,63 +390,9 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 .cloned()
                 .unwrap_or_default()
             {
-                if let Some(cfg) = self.icfg.get_cfg(call.caller)
-                    && matches!(
-                        cfg.operands.language,
-                        OperandLanguage::JavaScript | OperandLanguage::TypeScript
-                    )
-                    && let Some(site) = cfg.operands.calls.get(call.site.0 as usize)
-                    && cfg
-                        .operands
-                        .expressions
-                        .get(site.callee.0 as usize)
-                        .is_some_and(|e| matches!(e.kind, ExpressionKind::Member(name) if cfg.operands.operand_name(name) == Some("apply")))
-                {
-                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
-                }
-                // Target reachability is retained; expanded argument precision
-                // is explicitly incomplete for apply-array conventions.
                 self.callable_target(call, binding, origin, ReceiverSupply::FirstArgument);
             }
-            for call in self
-                .callables
-                .binds
-                .get(&value)
-                .cloned()
-                .unwrap_or_default()
-            {
-                if !self.step() {
-                    return;
-                }
-                let Some(cfg) = self.icfg.get_cfg(call.caller) else {
-                    continue;
-                };
-                let Some(site) = cfg.operands.calls.get(call.site.0 as usize) else {
-                    continue;
-                };
-                if site.arguments.len > 1 {
-                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
-                }
-                let result = ValueRef {
-                    function: call.caller,
-                    expression: site.result,
-                };
-                self.callable_value(result, binding.callee, binding.receiver);
-                if let Some(arg) = site
-                    .arguments
-                    .slice(&cfg.operands.arguments)
-                    .and_then(|s| s.first())
-                {
-                    self.callable_value(
-                        result,
-                        binding.callee,
-                        ReceiverSupply::BoundValue(ValueRef {
-                            function: call.caller,
-                            expression: arg.value,
-                        }),
-                    );
-                }
-            }
+            self.invocation_callable_fact(value, binding, origin);
         }
     }
     pub(super) fn callable_target(
@@ -354,6 +410,24 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             callee: binding.callee,
             receiver,
         };
+        if self.effective_construction_capability(target) == Some(false) {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
+            return;
+        }
+        if self.callables.opaque_argument_origins.contains(&origin) {
+            if self.callables.opaque_argument_targets.len() >= self.limits.max_targets
+                && !self.callables.opaque_argument_targets.contains(&target)
+            {
+                self.limit();
+                return;
+            }
+            self.callables.opaque_argument_targets.insert(target);
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
+        }
+        if self.defer_bound_source_target(target) && !self.invocation.actuals.contains_key(&target)
+        {
+            return;
+        }
         let evidence = ReceiverTarget { target, origin };
         if self.callables.evidence.contains(&evidence) {
             return;
@@ -366,6 +440,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         self.output.callable_targets.push(evidence);
         self.target(target);
     }
+    pub(super) fn opaque_callable_arguments(&self, target: InvocationTarget) -> bool {
+        self.callables.opaque_argument_targets.contains(&target)
+    }
+
     pub(super) fn index_callable_origin(&mut self, value: ValueRef, origin: OriginId) {
         self.callables
             .origin_values

@@ -18,21 +18,29 @@ use std::path::Path;
 use tree_sitter::Node;
 
 /// TypeScript language plugin
-pub struct TypeScriptPlugin;
+pub struct TypeScriptPlugin {
+    module_extensions: bool,
+}
 
 impl TypeScriptPlugin {
     /// Create a new TypeScript plugin
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self {
+            module_extensions: false,
+        })
+    }
+
+    pub(crate) fn explicit_module_profile() -> Self {
+        Self {
+            module_extensions: true,
+        }
     }
 
     fn find_containing_class_name(&self, node: Node, source: &[u8]) -> Option<String> {
         let mut current = node;
         while let Some(parent) = current.parent() {
-            if parent.kind() == "class"
-                && parent.child_by_field_name("name").is_none()
-                && let Some(name) =
-                    rgctl_plugin_helpers::ecmascript::default_export_class_name(parent, source)
+            if let Some(name) =
+                rgctl_plugin_helpers::ecmascript::class_expression_name(parent, source)
             {
                 return Some(name);
             }
@@ -412,7 +420,7 @@ impl TypeScriptPlugin {
                 self.find_containing_class_name(node, source)
                     .map(|c| format!("{c}.{raw_name}"))
             } else {
-                None
+                rgctl_plugin_helpers::ecmascript::object_literal_callable_name(node, source)
             };
             (raw_name, qualified_name, serde_json::Value::Null)
         };
@@ -524,7 +532,8 @@ impl TypeScriptPlugin {
             }
         }
 
-        let name = name
+        let name = rgctl_plugin_helpers::ecmascript::class_expression_name(node, source)
+            .or(name)
             .or_else(|| rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source))
             .ok_or_else(|| Error::ParseError {
                 file: file_path.into(),
@@ -535,6 +544,7 @@ impl TypeScriptPlugin {
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Class,
+            language: Some(rgctl_plugin_api::intern_language_cow("typescript")),
             qualified_name: None,
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -1004,11 +1014,10 @@ impl TypeScriptPlugin {
 
                 "class_declaration" | "abstract_class_declaration" | "class"
                     if node.kind() != "class"
-                        || (node.child_by_field_name("name").is_none()
-                            && rgctl_plugin_helpers::ecmascript::default_export_class_name(
-                                node, source,
-                            )
-                            .is_some()) =>
+                        || rgctl_plugin_helpers::ecmascript::class_expression_name(
+                            node, source,
+                        )
+                        .is_some() =>
                 {
                     symbols.push(plugin.extract_class(node, source, file_path)?);
                 }
@@ -1079,6 +1088,13 @@ impl TypeScriptPlugin {
         }
 
         traverse_for_symbols(root, source, &file_path_str, &mut symbols, self)?;
+        symbols.extend(rgctl_plugin_helpers::extract_cjs_require_symbols(
+            root,
+            source,
+            &file_path_str,
+            "typescript",
+        ));
+        rgctl_plugin_helpers::ecmascript::fold_inline_export_bindings(&mut symbols);
         Ok(symbols)
     }
 
@@ -1120,13 +1136,8 @@ impl TypeScriptPlugin {
         let call_file_index = CallFileIndex::new(file_path, symbols);
         let mut stack = vec![(root, 0usize)];
         let mut import_call_sites = Vec::new();
-        let mut array_prototype_exposed = false;
 
         while let Some((node, depth)) = stack.pop() {
-            array_prototype_exposed |=
-                rgctl_plugin_helpers::ecmascript_standard_calls::exposes_array_prototype(
-                    node, source,
-                );
             lexical_targets.observe(node, source);
             if depth > MAX_DEPTH {
                 continue;
@@ -1163,33 +1174,20 @@ impl TypeScriptPlugin {
         );
         let values = lexical_targets.value_visibility();
         lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
-        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
-        let standard_calls = rgctl_plugin_helpers::ecmascript_standard_calls::StandardCalls::new(
+        let selections = rgctl_plugin_helpers::ecmascript_calls::CallSelections::new(
+            root,
+            source,
             symbols,
-            rgctl_plugin_helpers::qualified_names::file_module(file_path),
-            array_prototype_exposed,
+            &values,
+            file_path,
+            "typescript",
         );
-        let mut standard_callbacks = Vec::new();
-        let receivers = rgctl_plugin_helpers::ecmascript_receivers::ReceiverTargets::new(
-            root, source, symbols, &values,
-        );
+        let mut selected_calls = Vec::new();
+        selections.module_invocations(&mut selected_calls);
+        selections.property_invocations(&mut selected_calls);
         let namespace_calls = crate::semantics::NamespaceCalls::new(symbols);
         for (node, range) in import_call_sites {
-            if node
-                .child_by_field_name("function")
-                .and_then(|member| member.child_by_field_name("object"))
-                .is_some_and(|object| object.kind() == "identifier")
-            {
-                receivers.annotate(node, source, &values, &mut relations[range.clone()]);
-            }
             namespace_calls.annotate(node, source, &values, &mut relations[range.clone()]);
-            crate::semantics::annotate_import_call(
-                node,
-                source,
-                &import_index,
-                &values,
-                &mut relations[range.clone()],
-            );
             contracts.annotate(
                 node,
                 source,
@@ -1197,16 +1195,9 @@ impl TypeScriptPlugin {
                 &values,
                 &mut relations[range.clone()],
             );
-            standard_calls.annotate(
-                node,
-                source,
-                &values,
-                &import_index,
-                &mut relations[range],
-                &mut standard_callbacks,
-            );
+            selections.annotate(node, &mut relations[range], &mut selected_calls);
         }
-        relations.extend(standard_callbacks);
+        relations.extend(selected_calls);
     }
 
     fn infer_ts_call_hints(
@@ -1510,8 +1501,12 @@ impl TypeScriptPlugin {
             .filter(|s| s.symbol_type == SymbolType::Function)
             .collect();
         let mut stack = vec![(root, 0usize)];
+        let mut lexical =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
+        let mut constructor_sites = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
+            lexical.observe(node, source);
             if depth > MAX_DEPTH {
                 continue;
             }
@@ -1525,6 +1520,7 @@ impl TypeScriptPlugin {
                 if let Some(ctor) = node.child_by_field_name("constructor")
                     && let Some(target) = type_name_from_node(ctor, source)
                 {
+                    let first = relations.len();
                     relations.push(Relation {
                         from,
                         to: simple_type_name(&target),
@@ -1535,6 +1531,7 @@ impl TypeScriptPlugin {
                         to_type_hint: None,
                         ..Default::default()
                     });
+                    constructor_sites.push((node, first..relations.len()));
                 }
             }
 
@@ -1544,6 +1541,20 @@ impl TypeScriptPlugin {
                 stack.push((child, depth + 1));
             }
         }
+        let values = lexical.value_visibility();
+        let selections = rgctl_plugin_helpers::ecmascript_calls::CallSelections::new(
+            root,
+            source,
+            symbols,
+            &values,
+            file_path,
+            "typescript",
+        );
+        let mut selected_calls = Vec::new();
+        for (node, range) in constructor_sites {
+            selections.annotate(node, &mut relations[range], &mut selected_calls);
+        }
+        relations.extend(selected_calls);
         Ok(())
     }
 
@@ -1776,7 +1787,11 @@ impl LanguagePlugin for TypeScriptPlugin {
     }
 
     fn file_extensions(&self) -> Vec<&str> {
-        vec!["ts", "tsx"]
+        if self.module_extensions {
+            vec!["mts", "cts"]
+        } else {
+            vec!["ts", "tsx"]
+        }
     }
 
     fn grammar(&self) -> Option<tree_sitter::Language> {

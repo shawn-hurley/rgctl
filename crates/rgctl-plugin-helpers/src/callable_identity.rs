@@ -524,7 +524,7 @@ pub fn symbol(mut symbol: Symbol, node: Node<'_>, source: &[u8], policy: Policy)
         || matches!(policy, Policy::Rust | Policy::Typescript)
         || (policy == Policy::C && declaration);
     if !needs_tuple {
-        return symbol;
+        return ecmascript_object_body(symbol, node, policy);
     }
 
     let groups = parameter_groups(node, policy);
@@ -685,6 +685,26 @@ pub fn symbol(mut symbol: Symbol, node: Node<'_>, source: &[u8], policy: Policy)
             ""
         }));
     }
+    ecmascript_object_body(symbol, node, policy)
+}
+
+fn ecmascript_object_body(mut symbol: Symbol, node: Node<'_>, policy: Policy) -> Symbol {
+    if matches!(policy, Policy::Javascript | Policy::Typescript)
+        && has_body(node)
+        && node.kind() == "method_definition"
+        && node.parent().is_some_and(|parent| parent.kind() == "object")
+        && !crate::qualified_names::is_anonymous_callable(&symbol.name)
+        // These computed names already use the unqualified ordinal stream.
+        && !(symbol.qualified_name.is_none() && symbol.name.contains('.'))
+    {
+        // A property slot is not the identity of its callable body. Use the
+        // existing lexical-name provenance; finish supplies the body ordinal.
+        // Keeping the display name also preserves descendant lexical paths.
+        symbol.qualified_name = Some("anonymous".into());
+        symbol.qualified_name_origin = rgctl_plugin_api::QualifiedNameOrigin::Lexical;
+        symbol.identity_discriminator = None;
+        symbol.override_identity = Some(Box::from(""));
+    }
     symbol
 }
 
@@ -705,11 +725,131 @@ fn callable_groups(symbols: &[Symbol]) -> HashMap<String, Vec<usize>> {
     groups
 }
 
+// Keep positional display names for CST selection, while graph identity uses
+// lexical ownership and sibling ordinal. Neither layout nor body text is identity.
+fn stabilize_ecmascript_anonymous(symbols: &mut [Symbol], relations: &mut [Relation]) {
+    let mut order: Vec<_> = symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            matches!(
+                symbol.symbol_type,
+                SymbolType::Function | SymbolType::Method | SymbolType::Class
+            )
+        })
+        .map(|(index, _)| index)
+        .collect();
+    order.sort_unstable_by_key(|&index| {
+        (
+            symbols[index].start_byte.unwrap_or(0),
+            std::cmp::Reverse(symbols[index].end_byte.unwrap_or(0)),
+        )
+    });
+    let mut scopes: Vec<(usize, String)> = Vec::new();
+    let mut ordinals = HashMap::new();
+    let mut unqualified_ordinals = HashMap::new();
+    let mut object_body_ordinals = HashMap::new();
+    let mut renamed: HashMap<String, Vec<usize>> = HashMap::new();
+    for index in order {
+        let symbol = &mut symbols[index];
+        let start = symbol.start_byte.unwrap_or(0) as usize;
+        while scopes.last().is_some_and(|&(parent, _)| parent <= start) {
+            scopes.pop();
+        }
+        let parent = scopes
+            .last()
+            .map(|(_, owner)| owner.as_str())
+            .unwrap_or("module");
+        let anonymous = crate::qualified_names::is_anonymous_callable(&symbol.name);
+        let unqualified = symbol.qualified_name.is_none()
+            && matches!(
+                symbol.symbol_type,
+                SymbolType::Function | SymbolType::Method
+            );
+        let object_body = !anonymous
+            && symbol.qualified_name_origin == rgctl_plugin_api::QualifiedNameOrigin::Lexical
+            && symbol.qualified_name.as_deref() == Some("anonymous")
+            && symbol.identity_discriminator.is_none();
+        let owner = if anonymous || unqualified || object_body {
+            // An unaddressable computed callable gets the same lexical identity
+            // mechanism, without consuming existing anonymous sibling ordinals
+            // or changing the display-derived scope paths of its children.
+            let identity = if anonymous {
+                let ordinal = ordinals.entry(parent.to_owned()).or_insert(0usize);
+                let identity = format!("{parent}/anonymous:{ordinal}");
+                *ordinal += 1;
+                identity
+            } else if object_body {
+                let ordinal = object_body_ordinals
+                    .entry(parent.to_owned())
+                    .or_insert(0usize);
+                let identity = format!("{parent}/object-body:{ordinal}");
+                *ordinal += 1;
+                identity
+            } else {
+                let ordinal = unqualified_ordinals
+                    .entry(parent.to_owned())
+                    .or_insert(0usize);
+                let identity = format!("{parent}/unqualified:{ordinal}");
+                *ordinal += 1;
+                identity
+            };
+            let old = symbol
+                .qualified_name
+                .clone()
+                .unwrap_or_else(|| symbol.name.clone());
+            symbol.qualified_name = Some("anonymous".into());
+            symbol.qualified_name_origin = rgctl_plugin_api::QualifiedNameOrigin::Lexical;
+            symbol.identity_discriminator = Some(identity.clone().into_boxed_str());
+            symbol.superseded_definition = false;
+            renamed.entry(old).or_default().push(index);
+            if anonymous {
+                identity
+            } else {
+                format!("{parent}/{}", symbol.name)
+            }
+        } else {
+            format!("{parent}/{}", symbol.name)
+        };
+        scopes.push((
+            symbol.end_byte.map(|end| end as usize).unwrap_or(start),
+            owner,
+        ));
+    }
+    let renamed: HashMap<_, _> = renamed
+        .into_iter()
+        .map(|(name, ids)| {
+            (
+                name,
+                crate::qualified_names::IntervalIndex::from_symbol_indices(ids, symbols),
+            )
+        })
+        .collect();
+    for relation in relations {
+        if let Some(index) = renamed
+            .get(&relation.from)
+            .and_then(|owners| owners.find_innermost(&relation.location))
+            && symbols[index].location.file == relation.location.file
+        {
+            relation.from = "anonymous".into();
+            relation.from_identity_discriminator = symbols[index].identity_discriminator.clone();
+        }
+    }
+}
+
 /// Finalize redefinition groups and annotate relation sources from exact spans.
 /// This runs on extraction workers and never reparses or traverses the CST.
 pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]) {
+    if matches!(policy, Policy::Javascript | Policy::Typescript) {
+        stabilize_ecmascript_anonymous(symbols, relations);
+    }
     let mut groups = callable_groups(symbols);
-    for indices in groups.values_mut() {
+    for (name, indices) in &mut groups {
+        if matches!(policy, Policy::Javascript | Policy::Typescript)
+            && crate::qualified_names::is_anonymous_callable(name)
+        {
+            continue;
+        }
         if indices.len() > 1 {
             indices.sort_by_key(|i| symbols[*i].start_byte.unwrap_or(0));
             if policy.dynamic() {

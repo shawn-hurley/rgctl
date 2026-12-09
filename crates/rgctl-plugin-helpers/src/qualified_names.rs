@@ -584,14 +584,14 @@ struct RangeCandidate {
 
 /// Only repeated aliases need an interval tree. It locates the innermost owner
 /// in O(log S), including repeated local names and same-line nested functions.
-struct IntervalIndex {
+pub(crate) struct IntervalIndex {
     spans: Vec<RangeCandidate>,
     maxima: Vec<Point>,
     leaves: usize,
 }
 
 impl IntervalIndex {
-    fn from_symbol_indices(mut ids: Vec<usize>, symbols: &[Symbol]) -> Self {
+    pub(crate) fn from_symbol_indices(mut ids: Vec<usize>, symbols: &[Symbol]) -> Self {
         let span_key = |&i: &usize| {
             (
                 loc_start(&symbols[i].location),
@@ -636,7 +636,7 @@ impl IntervalIndex {
         }
     }
 
-    fn find_innermost(&self, position: &SourceLocation) -> Option<usize> {
+    pub(crate) fn find_innermost(&self, position: &SourceLocation) -> Option<usize> {
         let limit = self
             .spans
             .partition_point(|s| s.start <= loc_start(position));

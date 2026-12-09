@@ -61,7 +61,9 @@ impl<'index, 'source> NativeBindings<'index, 'source> {
                 }
                 None => scopes.owner_at(at.start),
             };
-            if binding.function == Some(binding.declaration.0) && binding.function_declaration {
+            if binding.function_declaration
+                && (binding.function.is_none() || binding.function == Some(binding.declaration.0))
+            {
                 if let Some(enclosing) =
                     scopes.named_definition_owner(byte_span(binding.declaration)?)
                 {

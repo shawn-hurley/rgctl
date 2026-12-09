@@ -6,6 +6,9 @@ use crate::language_profile::{canonical_language_id, function_kinds_for};
 use rgctl_error::{Error, Result};
 use tree_sitter::Node;
 
+#[path = "operand_ecmascript_patterns.rs"]
+mod ecma_patterns;
+
 const EXPRESSION_DEPTH_LIMIT: usize = 64;
 
 fn checked_operand_index(value: usize) -> Result<u32> {
@@ -21,6 +24,10 @@ fn native_operand_span(node: Node<'_>) -> Result<OperandSpan> {
         start: checked_operand_index(node.start_byte())?,
         end: checked_operand_index(node.end_byte())?,
     })
+}
+
+fn native_new_target(node: Node<'_>) -> bool {
+    node.kind() == "meta_property" && node.child(0).is_some_and(|child| child.kind() == "new")
 }
 
 fn native_operand_children(node: Node<'_>) -> smallvec::SmallVec<[Node<'_>; 8]> {
@@ -41,12 +48,179 @@ fn unparenthesized_operand(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
+/// Dense list cardinality comes from CST punctuation, not aggregate values.
+/// A trailing comma is permitted; leading/repeated commas are elisions.
+fn native_dense_array(node: Node<'_>, language: OperandLanguage) -> bool {
+    if node.kind() != "array"
+        || !matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        )
+        || node.has_error()
+    {
+        return false;
+    }
+    let mut expecting_value = true;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "[" | "]" | "comment" => {}
+            "," => {
+                if expecting_value {
+                    return false;
+                }
+                expecting_value = true;
+            }
+            "spread_element" => return false,
+            _ => {
+                if !child.is_named() || !expecting_value || child.is_missing() {
+                    return false;
+                }
+                expecting_value = false;
+            }
+        }
+    }
+    true
+}
+
+/// Runtime class-definition roots: heritage, every computed key, then static
+/// initializers/blocks. Method bodies and instance values remain deferred.
+pub(crate) fn ecma_class_evaluation_roots(class: Node<'_>) -> Vec<(Node<'_>, bool)> {
+    let mut roots = Vec::new();
+    if let Some(heritage) = ecma_class_heritage_expression(class) {
+        roots.push((heritage, false));
+    }
+    let mut statics = Vec::new();
+    if let Some(body) = class.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            if let Some(key) = member
+                .child_by_field_name("name")
+                .or_else(|| member.child_by_field_name("property"))
+                && key.kind() == "computed_property_name"
+                && let Some(value) = key.named_child(0)
+            {
+                roots.push((value, false));
+            }
+            if member.kind() == "class_static_block" {
+                if let Some(body) = member.child_by_field_name("body") {
+                    statics.push((body, true));
+                }
+            } else if matches!(
+                member.kind(),
+                "field_definition" | "public_field_definition"
+            ) {
+                let mut header = member.walk();
+                if member
+                    .children(&mut header)
+                    .any(|token| token.kind() == "static")
+                    && let Some(value) = member.child_by_field_name("value")
+                {
+                    statics.push((value, true));
+                }
+            }
+        }
+    }
+    roots.extend(statics);
+    roots
+}
+
+pub(crate) fn ecma_class_heritage_expression(class: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = class.walk();
+    for heritage in class
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "class_heritage")
+    {
+        let mut cursor = heritage.walk();
+        for clause in heritage.named_children(&mut cursor) {
+            if clause.kind() == "implements_clause" {
+                continue;
+            }
+            return if clause.kind() == "extends_clause" {
+                clause.child_by_field_name("value")
+            } else {
+                Some(clause)
+            };
+        }
+    }
+    None
+}
+
+pub(crate) fn ecma_constructor_class<'a>(function: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+    if function.kind() != "method_definition" {
+        return None;
+    }
+    let mut header = function.walk();
+    if function
+        .children(&mut header)
+        .any(|token| matches!(token.kind(), "static" | "get" | "set" | "async" | "*"))
+    {
+        return None;
+    }
+    let name = function.child_by_field_name("name")?;
+    let raw = name.utf8_text(source).ok()?;
+    let constructor = match name.kind() {
+        "property_identifier" => {
+            raw == "constructor"
+                || raw.contains('\\')
+                    && rgctl_plugin_helpers::ecmascript::module_string_value(&format!("\"{raw}\""))
+                        .as_deref()
+                        == Some("constructor")
+        }
+        "string" => {
+            rgctl_plugin_helpers::ecmascript::module_string_value(raw).as_deref()
+                == Some("constructor")
+        }
+        _ => false,
+    };
+    if !constructor {
+        return None;
+    }
+    let body = function
+        .parent()
+        .filter(|node| node.kind() == "class_body")?;
+    body.parent().filter(|node| {
+        matches!(
+            node.kind(),
+            "class" | "class_declaration" | "abstract_class_declaration"
+        )
+    })
+}
+
+pub(crate) fn ecma_instance_initializer_roots(class: Node<'_>) -> Vec<Node<'_>> {
+    let mut roots = Vec::new();
+    if let Some(body) = class.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        for member in body
+            .named_children(&mut cursor)
+            .filter(|node| matches!(node.kind(), "field_definition" | "public_field_definition"))
+        {
+            let mut header = member.walk();
+            if !member
+                .children(&mut header)
+                .any(|token| token.kind() == "static")
+                && let Some(value) = member.child_by_field_name("value")
+            {
+                roots.push(value);
+            }
+        }
+    }
+    roots
+}
+
 pub(crate) fn lower_function_operands(
     language: &str,
     function: Node<'_>,
     body: Node<'_>,
     source: &[u8],
 ) -> Result<FunctionOperands> {
+    if matches!(language, "javascript" | "js" | "typescript" | "ts")
+        && let Some(class) = ecma_constructor_class(function, source)
+    {
+        let mut roots = ecma_instance_initializer_roots(class);
+        roots.push(body);
+        return lower_operand_roots(language, function, body, &roots, source);
+    }
     lower_operand_roots(language, function, body, &[body], source)
 }
 
@@ -93,6 +267,24 @@ pub(crate) fn lower_operand_roots(
         facts: FunctionOperands {
             language,
             status: OperandStatus::Captured,
+            source_constructible: if matches!(
+                language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            ) && !matches!(
+                function.kind(),
+                "class" | "class_declaration" | "abstract_class_declaration"
+            ) {
+                rgctl_plugin_helpers::ecmascript_builtin_calls::source_constructible(function)
+                    .and_then(|capability| {
+                        ecma_constructor_class(function, source).map_or(Some(capability), |class| {
+                            rgctl_plugin_helpers::ecmascript_builtin_calls::source_constructible(
+                                class,
+                            )
+                        })
+                    })
+            } else {
+                None
+            },
             span: Some(native_operand_span(function)?),
             source_line: Some(checked_operand_index(function.start_position().row + 1)?),
             ..Default::default()
@@ -101,6 +293,26 @@ pub(crate) fn lower_operand_roots(
         names: FxHashMap::default(),
         expressions: FxHashMap::default(),
         field_write_nodes: FxHashSet::default(),
+        ecma_shapes: FxHashMap::default(),
+        ecma_visibility: if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) {
+            ecma_patterns::visibility(function, source, canonical)?
+        } else {
+            None
+        },
+        ecma_static_receiver: None,
+        dynamic_this: matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && matches!(
+            function.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+        ),
         nested_kinds: function_kinds_for(canonical)?,
     };
     if matches!(
@@ -127,6 +339,18 @@ pub(crate) fn lower_operand_roots(
         lowerer.facts.go_package_function = true;
         lowerer.facts.go_simple_calls = simple_go_calls(function, body);
     }
+
+    if matches!(
+        language,
+        OperandLanguage::JavaScript | OperandLanguage::TypeScript
+    ) && function
+        .children(&mut function.walk())
+        .any(|child| child.kind() == "async")
+    {
+        // Source async wrapping is not a raw scalar return. Consumers which do
+        // not model that wrapping must retain this return-coverage qualification.
+        lowerer.diagnostic(function, OperandDiagnosticKind::ReturnConvention)?;
+    }
     if function.has_error() {
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
@@ -139,8 +363,31 @@ pub(crate) fn lower_operand_roots(
                     .any(|p| p.child_by_field_name("name").is_some())
             });
     lowerer.parameters(function)?;
-    let mut stack: Vec<_> = roots.iter().rev().copied().collect();
-    while let Some(node) = stack.pop() {
+    lowerer.ecmascript_implicit_bindings(function, body, roots)?;
+    let mut stack: Vec<_> = roots
+        .iter()
+        .rev()
+        .copied()
+        .map(|node| (node, None))
+        .collect();
+    while let Some((node, receiver)) = stack.pop() {
+        lowerer.ecma_static_receiver = receiver;
+        if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && matches!(
+            node.kind(),
+            "class" | "class_declaration" | "abstract_class_declaration"
+        ) {
+            let class = lowerer.expression(node, 0)?;
+            stack.extend(
+                ecma_class_evaluation_roots(node)
+                    .into_iter()
+                    .rev()
+                    .map(|(node, static_)| (node, if static_ { Some(class) } else { receiver })),
+            );
+            continue;
+        }
         if lowerer.is_callable_boundary(node) {
             // Keep the creation/definition value in its enclosing procedure;
             // the body is still lowered independently in its own CFG.
@@ -184,6 +431,30 @@ pub(crate) fn lower_operand_roots(
                     value,
                 });
             }
+        }
+        if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && (matches!(node.kind(), "call_expression" | "new_expression")
+            || matches!(
+                node.kind(),
+                "assignment_expression" | "augmented_assignment_expression" | "update_expression"
+            )
+            || (node.kind() == "unary_expression"
+                && node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| operator.kind() == "delete")))
+        {
+            // Unknown calls and object mutations can change the own-key set.
+            // Do not reuse a preceding literal shape across those effects.
+            lowerer.ecma_shapes.clear();
+        }
+        if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && matches!(node.kind(), "variable_declarator" | "assignment_expression")
+        {
+            lowerer.ecma_pattern_node(node)?;
         }
         if language == OperandLanguage::Go
             && node.kind() == "var_spec"
@@ -352,7 +623,55 @@ pub(crate) fn lower_operand_roots(
         if let Some(condition) = node.child_by_field_name("condition") {
             lowerer.expression(condition, 0)?;
         }
+        if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && node.kind() == "unary_expression"
+            && node
+                .utf8_text(source)
+                .ok()
+                .is_some_and(|s| s.trim_start().starts_with("delete "))
+        {
+            lowerer.expression(node, 0)?;
+            lowerer.diagnostic(node, OperandDiagnosticKind::LocalWriteShape)?;
+        }
+        if matches!(
+            language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && node.kind() == "export_statement"
+            && let Some(value) = node.child_by_field_name("value")
+        {
+            lowerer.expression(value, 0)?;
+        }
         match node.kind() {
+            "assignment_expression"
+            | "augmented_assignment_expression"
+            | "update_expression"
+            | "sequence_expression"
+            | "binary_expression"
+                if matches!(
+                    language,
+                    OperandLanguage::JavaScript | OperandLanguage::TypeScript
+                ) =>
+            {
+                lowerer.expression(node, 0)?;
+            }
+            "await_expression"
+                if matches!(
+                    language,
+                    OperandLanguage::JavaScript | OperandLanguage::TypeScript
+                ) =>
+            {
+                lowerer.expression(node, 0)?;
+            }
+            "this"
+                if matches!(
+                    language,
+                    OperandLanguage::JavaScript | OperandLanguage::TypeScript
+                ) =>
+            {
+                lowerer.expression(node, 0)?;
+            }
             "invocation_expression"
             | "function_call_expression"
             | "member_call_expression"
@@ -365,6 +684,16 @@ pub(crate) fn lower_operand_roots(
             | "object_creation_expression"
             | "new_expression" => {
                 lowerer.expression(node, 0)?;
+            }
+            "throw_statement"
+                if matches!(
+                    language,
+                    OperandLanguage::JavaScript | OperandLanguage::TypeScript
+                ) =>
+            {
+                if let Some(value) = node.named_child(0) {
+                    lowerer.expression(value, 0)?;
+                }
             }
             "return_statement" | "return_expression" | "return" | "co_return_statement" => {
                 lowerer.return_site(node, false)?
@@ -380,7 +709,8 @@ pub(crate) fn lower_operand_roots(
         let mut cursor = node.walk();
         stack.extend(
             node.named_children(&mut cursor)
-                .filter(|n| n.kind() != "comment"),
+                .filter(|n| n.kind() != "comment")
+                .map(|node| (node, receiver)),
         );
         stack[start..].reverse();
     }
@@ -466,11 +796,15 @@ fn simple_go_calls(function: Node<'_>, body: Node<'_>) -> Option<u32> {
 }
 
 struct Lowerer<'a> {
+    dynamic_this: bool,
+    ecma_static_receiver: Option<ExpressionId>,
     facts: FunctionOperands,
     source: &'a [u8],
     names: FxHashMap<&'a str, OperandNameId>,
     expressions: FxHashMap<usize, ExpressionId>,
     field_write_nodes: FxHashSet<usize>,
+    ecma_shapes: FxHashMap<(usize, usize), ecma_patterns::Shape>,
+    ecma_visibility: Option<rgctl_plugin_api::BindingVisibility<'a>>,
     nested_kinds: &'static [&'static str],
 }
 
@@ -597,6 +931,156 @@ impl<'a> Lowerer<'a> {
             self.diagnostic(node, OperandDiagnosticKind::DepthLimit)?;
         }
         Ok(parameters)
+    }
+
+    // Arrow bodies share these bindings with the closest ordinary function.
+    // Inspect each ordinary body once, stopping at independent callable bodies.
+    fn ecmascript_implicit_bindings(
+        &mut self,
+        function: Node<'_>,
+        body: Node<'_>,
+        roots: &[Node<'_>],
+    ) -> Result<()> {
+        if !matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) || !matches!(
+            function.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "method_definition"
+        ) {
+            return Ok(());
+        }
+        let mut needed_this = false;
+        let mut needed_arguments = false;
+        let mut needed_target = false;
+        let mut stack: Vec<_> = roots
+            .iter()
+            .rev()
+            .copied()
+            .map(|node| (node, 0usize))
+            .collect();
+        while let Some((node, depth)) = stack.pop() {
+            if depth >= 2048 {
+                self.diagnostic(node, OperandDiagnosticKind::DepthLimit)?;
+                continue;
+            }
+            if self.is_callable_boundary(node) && node.kind() != "arrow_function" {
+                continue;
+            }
+            needed_this |= matches!(node.kind(), "this" | "super");
+            needed_arguments |= node.kind() == "identifier"
+                && node.utf8_text(self.source).ok() == Some("arguments");
+            needed_target |= native_new_target(node);
+            stack.extend(
+                native_operand_children(node)
+                    .into_iter()
+                    .map(|n| (n, depth + 1)),
+            );
+        }
+        if needed_this
+            && !self
+                .facts
+                .formals
+                .iter()
+                .any(|f| f.kind == FormalKind::Receiver)
+        {
+            self.facts.receiver_convention = ReceiverConvention::ImplicitThis;
+            self.formal("this", None, FormalKind::Receiver, None)?;
+            self.dynamic_this = false;
+        }
+        if needed_target {
+            self.implicit_name("new.target")?;
+        }
+        if needed_arguments
+            && !self
+                .facts
+                .formals
+                .iter()
+                .any(|f| self.facts.operand_name(f.name) == Some("arguments"))
+        {
+            let container = self.implicit_name("arguments")?;
+            let simple = self.facts.formals.iter().all(|f| {
+                f.kind == FormalKind::Receiver
+                    || matches!(f.kind, FormalKind::Positional(_)) && f.default_value.is_none()
+            });
+            let mut strict = false;
+            let mut ancestor = Some(function);
+            while let Some(node) = ancestor {
+                if node.kind() == "class_body" {
+                    strict = true;
+                }
+                if node.kind() == "program"
+                    && native_operand_children(node)
+                        .iter()
+                        .any(|n| matches!(n.kind(), "import_statement" | "export_statement"))
+                {
+                    strict = true;
+                }
+                if matches!(node.kind(), "program" | "statement_block") {
+                    for child in native_operand_children(node) {
+                        if matches!(child.kind(), "import_statement" | "export_statement") {
+                            strict = true;
+                        }
+                        if child.kind() != "expression_statement" {
+                            break;
+                        }
+                        let Some(literal) = child.named_child(0).filter(|n| n.kind() == "string")
+                        else {
+                            break;
+                        };
+                        if matches!(
+                            literal.utf8_text(self.source).ok(),
+                            Some("\"use strict\"") | Some("'use strict'")
+                        ) {
+                            strict = true;
+                        }
+                    }
+                }
+                ancestor = node.parent();
+            }
+            for child in native_operand_children(body) {
+                if child.kind() != "expression_statement" {
+                    break;
+                }
+                let Some(literal) = child.named_child(0).filter(|n| n.kind() == "string") else {
+                    break;
+                };
+                strict |= matches!(
+                    literal.utf8_text(self.source).ok(),
+                    Some("\"use strict\"") | Some("'use strict'")
+                );
+            }
+            if simple && !strict {
+                let values: Vec<_> = self
+                    .facts
+                    .formals
+                    .iter()
+                    .filter(|f| f.kind != FormalKind::Receiver)
+                    .map(|f| f.value)
+                    .collect();
+                for value in values {
+                    self.facts
+                        .element_writes
+                        .push(ElementWriteFact { container, value });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn implicit_name(&mut self, text: &'a str) -> Result<ExpressionId> {
+        let name = self.intern_operand_name(text)?;
+        let id = ExpressionId(checked_operand_index(self.facts.expressions.len())?);
+        self.facts.expressions.push(ExpressionFact {
+            span: None,
+            kind: ExpressionKind::Name(name),
+            inputs: OperandRange::default(),
+        });
+        Ok(id)
     }
 
     fn parameters(&mut self, function: Node<'_>) -> Result<()> {
@@ -808,6 +1292,25 @@ impl<'a> Lowerer<'a> {
         let mut pending_vararg = false;
         let mut positional_start = self.facts.formals.len();
         for param in nodes {
+            // TypeScript's this annotation describes the implicit receiver and
+            // is erased from the runtime positional argument list.
+            if language == OperandLanguage::TypeScript
+                && let Some(receiver) = param
+                    .child_by_field_name("pattern")
+                    .filter(|pattern| pattern.kind() == "this")
+            {
+                self.facts.receiver_convention = ReceiverConvention::ImplicitThis;
+                if !self
+                    .facts
+                    .formals
+                    .iter()
+                    .any(|formal| formal.kind == FormalKind::Receiver)
+                {
+                    self.formal("this", Some(receiver), FormalKind::Receiver, None)?;
+                }
+                self.dynamic_this = false;
+                continue;
+            }
             // Python wraps annotated *args/**kwargs in a typed_parameter.
             // Bind its splat pattern; the annotation is not a formal value.
             let param = if language == OperandLanguage::Python && param.kind() == "typed_parameter"
@@ -1089,9 +1592,186 @@ impl<'a> Lowerer<'a> {
         Ok(None)
     }
 
+    fn ecma_value_operation(
+        &mut self,
+        node: Node<'_>,
+        depth: usize,
+        inputs: &mut smallvec::SmallVec<[ExpressionId; 4]>,
+    ) -> Result<Option<ExpressionKind>> {
+        let id = self.expressions[&node.id()];
+        let kind = match node.kind() {
+            "sequence_expression" => {
+                let mut last = None;
+                for child in native_operand_children(node) {
+                    last = Some(self.expression(child, depth + 1)?);
+                }
+                if let Some(last) = last {
+                    inputs.push(last);
+                }
+                ExpressionKind::Parenthesized
+            }
+            "assignment_expression" => {
+                // A written reference still has a native base/key identity;
+                // only the assignment result aliases the RHS value.
+                if let Some(left) = node.child_by_field_name("left")
+                    && matches!(left.kind(), "member_expression" | "subscript_expression")
+                {
+                    self.expression(left, depth + 1)?;
+                }
+                let Some(right) = node.child_by_field_name("right") else {
+                    return Ok(None);
+                };
+                inputs.push(self.expression(right, depth + 1)?);
+                ExpressionKind::Parenthesized
+            }
+            "augmented_assignment_expression" => {
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return Ok(None);
+                };
+                let lhs = self.expression(left, depth + 1)?;
+                inputs.push(lhs);
+                inputs.push(self.expression(right, depth + 1)?);
+                self.facts.assignment_values.push(AssignmentValueFact {
+                    target: native_operand_span(left)?,
+                    value: id,
+                });
+                let operator = node
+                    .child_by_field_name("operator")
+                    .and_then(|op| op.utf8_text(self.source).ok());
+                if matches!(operator, Some("&&=" | "||=" | "??=")) {
+                    ExpressionKind::Conditional { condition: lhs }
+                } else {
+                    ExpressionKind::Computation
+                }
+            }
+            "update_expression" => {
+                let Some(argument) = node
+                    .child_by_field_name("argument")
+                    .or_else(|| node.named_child(0))
+                else {
+                    return Ok(None);
+                };
+                let old = self.expression(argument, depth + 1)?;
+                inputs.push(old);
+                let prefix = node
+                    .child(0)
+                    .is_some_and(|child| matches!(child.kind(), "++" | "--"));
+                let stored = if prefix {
+                    id
+                } else {
+                    let value = ExpressionId(checked_operand_index(self.facts.expressions.len())?);
+                    let children = self.inputs(&[old])?;
+                    self.facts.expressions.push(ExpressionFact {
+                        span: None,
+                        kind: ExpressionKind::Computation,
+                        inputs: children,
+                    });
+                    value
+                };
+                self.facts.assignment_values.push(AssignmentValueFact {
+                    target: native_operand_span(argument)?,
+                    value: stored,
+                });
+                if prefix {
+                    ExpressionKind::Computation
+                } else {
+                    ExpressionKind::Parenthesized
+                }
+            }
+            "binary_expression" => {
+                let operator = node
+                    .child_by_field_name("operator")
+                    .and_then(|op| op.utf8_text(self.source).ok());
+                if !matches!(operator, Some("&&" | "||" | "??")) {
+                    return Ok(None);
+                }
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return Ok(None);
+                };
+                let left = self.expression(left, depth + 1)?;
+                inputs.push(left);
+                inputs.push(self.expression(right, depth + 1)?);
+                ExpressionKind::Conditional { condition: left }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(kind))
+    }
+
+    // Keep JS/TS-only cursor and member temporaries off every recursive
+    // expression frame, including constrained workers lowering other languages.
+    #[inline(never)]
+    fn ecmascript_object_members(
+        &mut self,
+        node: Node<'_>,
+        depth: usize,
+        id: ExpressionId,
+    ) -> Result<()> {
+        for child in native_operand_children(node) {
+            if child.kind() == "pair"
+                && let (Some(key), Some(value)) = (
+                    child.child_by_field_name("key"),
+                    child.child_by_field_name("value"),
+                )
+                && matches!(key.kind(), "property_identifier" | "identifier")
+            {
+                let member = self.node_name(key)?;
+                let value = self.expression(value, depth + 1)?;
+                self.facts.field_writes.push(FieldWriteFact {
+                    receiver: id,
+                    member,
+                    value,
+                });
+            } else if child.kind() == "method_definition"
+                && !child
+                    .children(&mut child.walk())
+                    .any(|token| matches!(token.kind(), "get" | "set"))
+                && let Some(key) = child.child_by_field_name("name")
+                && matches!(key.kind(), "property_identifier" | "identifier")
+            {
+                let member = self.node_name(key)?;
+                let value = self.expression(child, depth + 1)?;
+                self.facts.field_writes.push(FieldWriteFact {
+                    receiver: id,
+                    member,
+                    value,
+                });
+            } else if child.kind() == "shorthand_property_identifier" {
+                let member = self.node_name(child)?;
+                let value = self.expression(child, depth + 1)?;
+                self.facts.field_writes.push(FieldWriteFact {
+                    receiver: id,
+                    member,
+                    value,
+                });
+            } else {
+                self.diagnostic(child, OperandDiagnosticKind::InvocationShape)?;
+            }
+        }
+        Ok(())
+    }
+
     fn expression(&mut self, node: Node<'_>, depth: usize) -> Result<ExpressionId> {
         if let Some(&id) = self.expressions.get(&node.id()) {
             return Ok(id);
+        }
+        if self.dynamic_this && node.kind() == "this" && self.ecma_static_receiver.is_none() {
+            self.dynamic_this = false;
+            if !self
+                .facts
+                .formals
+                .iter()
+                .any(|formal| formal.kind == FormalKind::Receiver)
+            {
+                self.facts.receiver_convention = ReceiverConvention::ImplicitThis;
+                self.formal("this", None, FormalKind::Receiver, None)?;
+            }
         }
         let id = ExpressionId(checked_operand_index(self.facts.expressions.len())?);
         self.expressions.insert(node.id(), id);
@@ -1106,10 +1786,30 @@ impl<'a> Lowerer<'a> {
         }
         let kind = node.kind();
         let mut inputs = smallvec::SmallVec::<[ExpressionId; 4]>::new();
-        let expression_kind = if self.is_callable_boundary(node) {
+        let expression_kind = if kind == "this"
+            && let Some(class) = self.ecma_static_receiver
+        {
+            inputs.push(class);
+            ExpressionKind::Parenthesized
+        } else if self.is_callable_boundary(node) {
             self.diagnostic(node, OperandDiagnosticKind::NestedCallable)?;
             ExpressionKind::Unknown
         } else if let Some(kind) = self.deferred_operand_kind(node, depth, &mut inputs)? {
+            kind
+        } else if native_new_target(node) {
+            ExpressionKind::Name(self.intern_operand_name("new.target")?)
+        } else if matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && matches!(
+            kind,
+            "sequence_expression"
+                | "assignment_expression"
+                | "augmented_assignment_expression"
+                | "update_expression"
+                | "binary_expression"
+        ) && let Some(kind) = self.ecma_value_operation(node, depth, &mut inputs)?
+        {
             kind
         } else if kind == "generic_type"
             && self.facts.language != OperandLanguage::Go
@@ -1124,7 +1824,7 @@ impl<'a> Lowerer<'a> {
             inputs.push(self.expression(base, depth + 1)?);
             for child in native_operand_children(node)
                 .into_iter()
-                .filter(|n| n.id() != base.id())
+                .filter(|n| n.id() != base.id() && n.kind() != "optional_chain")
             {
                 inputs.push(self.expression(child, depth + 1)?);
             }
@@ -1182,25 +1882,7 @@ impl<'a> Lowerer<'a> {
                 OperandLanguage::JavaScript | OperandLanguage::TypeScript
             )
         {
-            for child in native_operand_children(node) {
-                if child.kind() == "pair"
-                    && let (Some(key), Some(value)) = (
-                        child.child_by_field_name("key"),
-                        child.child_by_field_name("value"),
-                    )
-                    && matches!(key.kind(), "property_identifier" | "identifier")
-                {
-                    let member = self.node_name(key)?;
-                    let value = self.expression(value, depth + 1)?;
-                    self.facts.field_writes.push(FieldWriteFact {
-                        receiver: id,
-                        member,
-                        value,
-                    });
-                } else {
-                    self.diagnostic(child, OperandDiagnosticKind::InvocationShape)?;
-                }
-            }
+            self.ecmascript_object_members(node, depth, id)?;
             ExpressionKind::Collection
         } else if matches!(
             kind,
@@ -1385,6 +2067,11 @@ impl<'a> Lowerer<'a> {
             kind: expression_kind,
             inputs,
         };
+        if expression_kind == ExpressionKind::Collection
+            && native_dense_array(node, self.facts.language)
+        {
+            self.facts.dense_array_literals.push(id);
+        }
         Ok(id)
     }
 
@@ -1393,7 +2080,14 @@ impl<'a> Lowerer<'a> {
         let kind = if matches!(
             node.kind(),
             "new_expression" | "object_creation_expression" | "instance_expression"
-        ) {
+        ) || matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && node.kind() == "call_expression"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|function| function.kind() == "super")
+        {
             InvocationKind::Construction
         } else {
             InvocationKind::Call
@@ -1421,19 +2115,52 @@ impl<'a> Lowerer<'a> {
                 n
             }
         });
+        let mut reference_node = callee_node;
+        if matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) {
+            for _ in 0..EXPRESSION_DEPTH_LIMIT {
+                let Some(reference) = reference_node else {
+                    break;
+                };
+                if reference.kind() != "parenthesized_expression" {
+                    break;
+                }
+                reference_node = reference.named_child(0);
+            }
+        }
         let receiver_node = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("receiver"))
             .or_else(|| {
-                callee_node
+                reference_node
                     .and_then(member_parts)
                     .map(|(receiver, _)| receiver)
             })
-            .or_else(|| callee_node.and_then(native_element_base))
+            .or_else(|| reference_node.and_then(native_element_base))
             .or_else(|| callee_node.and_then(|n| go_indexed_type_base(n, self.facts.language)));
-        let receiver = receiver_node
-            .map(|n| self.expression(n, depth))
-            .transpose()?;
+        let receiver = if matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && receiver_node.is_some_and(|n| n.kind() == "super")
+        {
+            Some(
+                match self
+                    .facts
+                    .formals
+                    .iter()
+                    .find(|f| f.kind == FormalKind::Receiver)
+                {
+                    Some(formal) => formal.value,
+                    None => self.implicit_name("this")?,
+                },
+            )
+        } else {
+            receiver_node
+                .map(|n| self.expression(n, depth))
+                .transpose()?
+        };
         let callee = match callee_node {
             Some(n) => self.expression(n, depth)?,
             None => {

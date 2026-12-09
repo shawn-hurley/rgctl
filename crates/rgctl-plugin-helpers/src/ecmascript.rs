@@ -1,8 +1,257 @@
 //! Shared ECMAScript module and class-heritage extraction for JS/TS plugins.
 
 use rgctl_plugin_api::{ImportBinding, Relation, RelationType, SourceLocation, Symbol, SymbolType};
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 use tree_sitter::Node;
+
+pub(crate) fn identifier_name(name: &str) -> Option<Cow<'_, str>> {
+    if !name.contains('\\') {
+        return Some(Cow::Borrowed(name));
+    }
+    let mut result = String::with_capacity(name.len());
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            result.push(c);
+            continue;
+        }
+        if chars.next()? != 'u' {
+            return None;
+        }
+        let first = chars.next()?;
+        let mut code = 0u32;
+        if first == '{' {
+            let mut digits = 0;
+            loop {
+                let c = chars.next()?;
+                if c == '}' {
+                    break;
+                }
+                digits += 1;
+                if digits > 6 {
+                    return None;
+                }
+                code = code.checked_mul(16)?.checked_add(c.to_digit(16)?)?;
+            }
+            if digits == 0 {
+                return None;
+            }
+        } else {
+            code = first.to_digit(16)?;
+            for _ in 0..3 {
+                code = code * 16 + chars.next()?.to_digit(16)?;
+            }
+        }
+        result.push(char::from_u32(code)?);
+    }
+    Some(Cow::Owned(result))
+}
+
+/// Decoded ECMAScript StringValue used by module specifiers.
+pub fn module_string_value(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    let quote = chars.next()?;
+    if !matches!(quote, '\'' | '"' | '`') || !raw.ends_with(quote) {
+        return None;
+    }
+    let body = &raw[quote.len_utf8()..raw.len() - quote.len_utf8()];
+    let mut chars = body.chars().peekable();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let escaped = chars.next()?;
+        match escaped {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '\n' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            'u' => {
+                let mut digits = String::new();
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                        digits.push(c);
+                        if digits.len() > 6 {
+                            return None;
+                        }
+                    }
+                } else {
+                    for _ in 0..4 {
+                        digits.push(chars.next()?);
+                    }
+                }
+                let code = u32::from_str_radix(&digits, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            'x' => {
+                let digits: String = chars.by_ref().take(2).collect();
+                if digits.len() != 2 {
+                    return None;
+                }
+                out.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+            }
+            '0' if !chars.peek().is_some_and(char::is_ascii_digit) => out.push('\0'),
+            '0'..='9' => return None,
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn module_binding_symbol(
+    node: Node<'_>,
+    file_path: &str,
+    language: &str,
+    local: &str,
+    module: Option<&str>,
+    imported: Option<&str>,
+    exported: bool,
+    commonjs: bool,
+) -> Symbol {
+    let mut symbol = Symbol {
+        name: if exported {
+            format!("export-binding:{local}")
+        } else {
+            module.map_or_else(|| local.to_owned(), |m| format!("{m}:{local}"))
+        },
+        symbol_type: SymbolType::Import,
+        language: Some(rgctl_plugin_api::intern_language_cow(language)),
+        location: source_location(node, file_path),
+        import_binding: Some(Box::new(ImportBinding {
+            local: local.into(),
+            target: match (module, imported) {
+                (Some(m), Some(n)) => format!("{m}.{n}"),
+                (Some(m), None) => m.into(),
+                (None, Some(n)) => n.into(),
+                (None, None) => local.into(),
+            }
+            .into_boxed_str(),
+            module: module.map(Into::into),
+            imported: imported.map(Into::into),
+            commonjs,
+            target_file: (exported && module.is_none()).then(|| file_path.into()),
+            exported,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    crate::spans::record_symbol_spans(&mut symbol, node, None);
+    symbol
+}
+
+/// Add typed binding evidence to the existing source export declaration.
+/// A single exported binding has one graph declaration, not a duplicate anchor.
+pub fn merge_export_declaration(raw: Option<Symbol>, mut bindings: Vec<Symbol>) -> Vec<Symbol> {
+    if let Some(mut raw) = raw {
+        if bindings.len() == 1 {
+            raw.import_binding = bindings.pop().and_then(|symbol| symbol.import_binding);
+            vec![raw]
+        } else {
+            bindings.push(raw);
+            bindings
+        }
+    } else {
+        bindings
+    }
+}
+
+/// Keep inline exported declarations as their actual source nodes. Explicit
+/// export specifiers and default aliases retain their separate binding nodes.
+/// Exact name spans make this an indexed declaration match, not name inference.
+pub fn fold_inline_export_bindings(symbols: &mut Vec<Symbol>) {
+    fn name_span(symbol: &Symbol) -> Option<(u32, u32)> {
+        let start = symbol.start_byte?;
+        let (relative, length) = if let Some(relative) = symbol.name_rel_offset {
+            (
+                u32::from(relative),
+                symbol
+                    .name_token_len
+                    .map(u32::from)
+                    .or_else(|| u32::try_from(symbol.name.len()).ok())?,
+            )
+        } else {
+            symbol.name_span_overflow?
+        };
+        let start = start.checked_add(relative)?;
+        Some((start, start.checked_add(length)?))
+    }
+    let mut files = std::collections::HashMap::new();
+    let file_ids: Vec<_> = symbols
+        .iter()
+        .map(|symbol| {
+            let next = files.len();
+            *files.entry(symbol.location.file.as_str()).or_insert(next)
+        })
+        .collect();
+    drop(files);
+    let mut declarations = std::collections::HashMap::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        if matches!(symbol.symbol_type, SymbolType::Function | SymbolType::Class)
+            && let Some((start, end)) = name_span(symbol)
+        {
+            declarations
+                .entry((file_ids[index], start, end))
+                .and_modify(|candidate| *candidate = None)
+                .or_insert(Some(index));
+        }
+    }
+    let mut folded = vec![false; symbols.len()];
+    for index in 0..symbols.len() {
+        let symbol = &symbols[index];
+        if symbol.symbol_type != SymbolType::Import {
+            continue;
+        }
+        let Some(binding) = symbol.import_binding.as_deref() else {
+            continue;
+        };
+        if !binding.exported
+            || binding.type_only
+            || binding.commonjs
+            || binding.module.is_some()
+            || binding.imported.as_deref() != Some(binding.local.as_ref())
+            || binding.target.as_ref() != binding.local.as_ref()
+            || binding.target_file.as_deref() != Some(symbol.location.file.as_str())
+        {
+            continue;
+        }
+        let Some((start, end)) =
+            name_span(symbol).or_else(|| symbol.start_byte.zip(symbol.end_byte))
+        else {
+            continue;
+        };
+        let Some(&Some(declaration)) = declarations.get(&(file_ids[index], start, end)) else {
+            continue;
+        };
+        if symbols[declaration].import_binding.is_some()
+            || symbols[declaration].name.as_str() != binding.local.as_ref()
+        {
+            continue;
+        }
+        let binding = symbols[index].import_binding.take();
+        symbols[declaration].import_binding = binding;
+        folded[index] = true;
+    }
+    let mut index = 0;
+    symbols.retain(|_| {
+        let keep = !folded[index];
+        index += 1;
+        keep
+    });
+}
 
 /// Extract `Import` symbols from `import_statement` nodes.
 pub fn extract_import_symbols(
@@ -26,10 +275,7 @@ pub fn extract_import_symbols(
     let mut module = None;
 
     if let Some(src) = node.child_by_field_name("source") {
-        module = src
-            .utf8_text(source)
-            .ok()
-            .map(|s| s.trim_matches(['"', '\'']).to_string());
+        module = src.utf8_text(source).ok().and_then(module_string_value);
     } else {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -43,7 +289,7 @@ pub fn extract_import_symbols(
     }
 
     let name = module.clone().unwrap_or_else(|| text.clone());
-    symbols.push(import_symbol(
+    let mut dependency = import_symbol(
         &name,
         node,
         file_path,
@@ -52,7 +298,16 @@ pub fn extract_import_symbols(
         module.as_deref(),
         None,
         None,
-    ));
+    );
+    if let Some(module) = module.as_deref() {
+        dependency.import_binding = Some(Box::new(ImportBinding {
+            local: name.clone().into(),
+            target: module.into(),
+            module: Some(module.into()),
+            ..Default::default()
+        }));
+    }
+    symbols.push(dependency);
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -68,6 +323,9 @@ pub fn extract_import_symbols(
         );
     }
 
+    if symbols.len() > 1 {
+        symbols[0].import_binding = None;
+    }
     symbols
 }
 
@@ -193,8 +451,121 @@ pub fn extract_reexport_symbols(
     let module = node
         .child_by_field_name("source")
         .and_then(|n| n.utf8_text(source).ok())
-        .map(|text| text.trim_matches(['\'', '"']));
+        .and_then(module_string_value);
     let mut symbols = Vec::new();
+    let is_default = {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .any(|child| child.kind() == "default")
+    };
+    if let Some(module) = module.as_deref() {
+        let namespace = {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find(|child| child.kind() == "namespace_export")
+        };
+        let star = {
+            let mut cursor = node.walk();
+            node.children(&mut cursor).any(|child| child.kind() == "*")
+        };
+        if let Some(namespace) = namespace {
+            let alias = namespace
+                .child_by_field_name("name")
+                .or_else(|| namespace.named_child(0));
+            if let Some(alias) = alias.and_then(|name| name.utf8_text(source).ok()) {
+                symbols.push(module_binding_symbol(
+                    namespace,
+                    file_path,
+                    language,
+                    alias,
+                    Some(module),
+                    None,
+                    true,
+                    false,
+                ));
+            }
+        } else if star {
+            symbols.push(module_binding_symbol(
+                node,
+                file_path,
+                language,
+                "*",
+                Some(module),
+                None,
+                true,
+                false,
+            ));
+        }
+    } else if !is_default && let Some(declaration) = node.child_by_field_name("declaration") {
+        if matches!(
+            declaration.kind(),
+            "function_declaration"
+                | "generator_function_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration"
+        ) && let Some(name) = declaration.child_by_field_name("name")
+            && let Ok(local) = name.utf8_text(source)
+        {
+            symbols.push(module_binding_symbol(
+                name,
+                file_path,
+                language,
+                local,
+                None,
+                Some(local),
+                true,
+                false,
+            ));
+        } else if matches!(
+            declaration.kind(),
+            "lexical_declaration" | "variable_declaration"
+        ) {
+            let mut cursor = declaration.walk();
+            for declarator in declaration.named_children(&mut cursor) {
+                if declarator.kind() == "variable_declarator"
+                    && let Some(name) = declarator
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                    && let Ok(local) = name.utf8_text(source)
+                {
+                    symbols.push(module_binding_symbol(
+                        name,
+                        file_path,
+                        language,
+                        local,
+                        None,
+                        Some(local),
+                        true,
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    if language == "typescript" {
+        let mut cursor = node.walk();
+        if node.children(&mut cursor).any(|child| child.kind() == "=")
+            && let Some(value) = node
+                .child_by_field_name("value")
+                .or_else(|| node.named_child(0))
+            && let Some(target) = if value.kind() == "identifier" {
+                value.utf8_text(source).ok().map(str::to_owned)
+            } else {
+                ecmascript_function_symbol_name(value, source)
+            }
+        {
+            symbols.push(module_binding_symbol(
+                value,
+                file_path,
+                language,
+                "default",
+                None,
+                Some(&target),
+                true,
+                false,
+            ));
+        }
+    }
     let mut cursor = node.walk();
     if node
         .children(&mut cursor)
@@ -203,7 +574,18 @@ pub fn extract_reexport_symbols(
         let declaration = node
             .child_by_field_name("declaration")
             .or_else(|| node.child_by_field_name("value"));
-        if let Some(declaration) = declaration {
+        if let Some(mut declaration) = declaration {
+            // Grouping preserves the exported callable value and source identity.
+            // Keep the actual callable span rather than the enclosing parentheses.
+            for _ in 0..2048 {
+                if declaration.kind() != "parenthesized_expression" {
+                    break;
+                }
+                let Some(inner) = declaration.named_child(0) else {
+                    break;
+                };
+                declaration = inner;
+            }
             let target = if is_ecmascript_function_node(declaration) {
                 ecmascript_function_symbol_name(declaration, source)
             } else if declaration.kind() == "identifier" {
@@ -266,7 +648,7 @@ pub fn extract_reexport_symbols(
                 file_path,
                 language,
                 type_only,
-                module,
+                module.as_deref(),
                 Some(local),
                 Some(original),
                 false,
@@ -286,150 +668,24 @@ pub fn extract_reexport_symbols(
 /// `Extends` edges from `class_heritage` / `extends_clause` on a class declaration.
 /// Extract CommonJS `require('module')` call sites as `Import` symbols.
 pub fn extract_cjs_require_symbols(
-    root: Node,
+    root: Node<'_>,
     source: &[u8],
     file_path: &str,
     language: &str,
 ) -> Vec<Symbol> {
-    const MAX_DEPTH: usize = 2048;
-    let mut symbols = Vec::new();
-    let mut candidates = Vec::new();
-    static JS: rgctl_plugin_api::LanguageSemantics = rgctl_plugin_api::LanguageSemantics::new(
-        "javascript",
-        rgctl_plugin_api::CallNamespace::Values,
-        true,
-        crate::ecmascript_bindings::observe,
-    );
-    static TS: rgctl_plugin_api::LanguageSemantics = rgctl_plugin_api::LanguageSemantics::new(
-        "typescript",
-        rgctl_plugin_api::CallNamespace::Values,
-        true,
-        crate::ecmascript_bindings::observe,
-    );
-    let mut bindings =
-        rgctl_plugin_api::LexicalCallTargets::with_semantics(if language == "typescript" {
-            &TS
-        } else {
-            &JS
-        });
-    let mut stack = vec![(root, 0usize)];
-
-    while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_DEPTH {
-            continue;
+    let mut symbols = crate::ecmascript_host::extract(root, source, file_path, language);
+    // Compatibility metadata belongs only to this legacy extraction API.
+    // Cold extraction consumes the typed host facts directly.
+    for symbol in &mut symbols {
+        if let Some(binding) = symbol.import_binding.as_deref().filter(|b| b.commonjs) {
+            symbol.metadata = if binding.module.as_deref() == Some(symbol.name.as_str()) {
+                serde_json::json!({"language":language,"module_system":"cjs","module":binding.module})
+            } else {
+                serde_json::json!({"module_system":"cjs"})
+            };
         }
-        bindings.observe(node, source);
-        if matches!(
-            node.kind(),
-            "function_declaration" | "generator_function_declaration"
-        ) && let Some(name) = node.child_by_field_name("name")
-        {
-            let mut parent = node.parent();
-            for _ in 0..MAX_DEPTH {
-                let Some(scope) = parent else {
-                    break;
-                };
-                if matches!(scope.kind(), "program" | "statement_block" | "switch_body") {
-                    bindings.bind_value_in_range(
-                        name,
-                        node,
-                        source,
-                        scope.start_byte(),
-                        scope.end_byte(),
-                    );
-                    break;
-                }
-                parent = scope.parent();
-            }
-        }
-        let imported = match node.kind() {
-            "import_specifier" => node
-                .child_by_field_name("alias")
-                .or_else(|| node.child_by_field_name("name")),
-            "namespace_import" => node.named_child(0),
-            "import_clause" => node.named_child(0).filter(|n| n.kind() == "identifier"),
-            _ => None,
-        };
-        if let Some(local) = imported {
-            bindings.bind_value_in_range(local, node, source, root.start_byte(), root.end_byte());
-        }
-        if node.kind() == "call_expression" {
-            let is_require = node
-                .child_by_field_name("function")
-                .and_then(|f| f.utf8_text(source).ok())
-                == Some("require");
-            if is_require && let Some(module) = require_module_argument(node, source) {
-                candidates.push((node, module));
-            }
-        }
-
-        let mut cursor = node.walk();
-        let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push((child, depth + 1));
-        }
-    }
-
-    let values = bindings.value_visibility();
-    for (node, module) in candidates {
-        if values.contains("require", node.start_byte()) {
-            continue;
-        }
-        let mut meta = serde_json::json!({
-            "language": language,
-            "module_system": "cjs",
-        });
-        meta["module"] = serde_json::Value::String(module.clone());
-        let mut symbol = Symbol {
-            name: module,
-            symbol_type: SymbolType::Import,
-            qualified_name: None,
-            location: source_location(node, file_path),
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: meta,
-            ..Default::default()
-        };
-        crate::spans::record_symbol_spans(&mut symbol, node, None);
-        symbols.push(symbol);
     }
     symbols
-}
-
-fn require_module_argument(call: Node, source: &[u8]) -> Option<String> {
-    let mut cursor = call.walk();
-    for child in call.children(&mut cursor) {
-        if child.kind() == "arguments" || child.kind() == "argument_list" {
-            let mut ac = child.walk();
-            for arg in child.children(&mut ac) {
-                if arg.kind() == "string" || arg.kind() == "string_fragment" {
-                    return arg
-                        .utf8_text(source)
-                        .ok()
-                        .map(|s| s.trim_matches(['"', '\'']).to_string());
-                }
-                if arg.kind() == "template_string"
-                    && let Some(inner) = arg.named_child(0)
-                {
-                    return inner
-                        .utf8_text(source)
-                        .ok()
-                        .map(|s| s.trim_matches(['"', '\'']).to_string());
-                }
-            }
-        }
-        if child.kind() == "string" {
-            return child
-                .utf8_text(source)
-                .ok()
-                .map(|s| s.trim_matches(['"', '\'']).to_string());
-        }
-    }
-    None
 }
 
 pub fn extract_class_extends_relations(
@@ -736,6 +992,40 @@ pub fn ecmascript_function_symbol_name(node: Node<'_>, source: &[u8]) -> Option<
     None
 }
 
+/// Source-owned object literal slot for a directly initialized named object.
+pub fn object_literal_callable_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let pair = node.parent().filter(|parent| parent.kind() == "pair")?;
+    let object = pair.parent().filter(|parent| parent.kind() == "object")?;
+    let declaration = object
+        .parent()
+        .filter(|parent| parent.kind() == "variable_declarator")?;
+    let owner = declaration.child_by_field_name("name")?;
+    let property = pair.child_by_field_name("key")?;
+    if owner.kind() != "identifier" || property.kind() != "property_identifier" {
+        return None;
+    }
+    Some(format!(
+        "{}.{}",
+        owner.utf8_text(source).ok()?,
+        property.utf8_text(source).ok()?
+    ))
+}
+
+/// A class expression's binding names its graph owner; its own name remains private.
+pub fn class_expression_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "class" {
+        return None;
+    }
+    node.parent()
+        .filter(|parent| parent.kind() == "variable_declarator")
+        .and_then(|parent| parent.child_by_field_name("name"))
+        .filter(|name| name.kind() == "identifier")
+        .or_else(|| node.child_by_field_name("name"))
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(str::to_owned)
+        .or_else(|| default_export_class_name(node, source))
+}
+
 /// Resolve a display name for `arrow_function` / `function_expression` from a
 /// parent binding: `variable_declarator`, object `pair`, or class field.
 ///
@@ -865,7 +1155,6 @@ fn source_location(node: Node, file_path: &str) -> SourceLocation {
         end_column: node.end_position().column,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

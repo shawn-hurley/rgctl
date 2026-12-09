@@ -12,11 +12,13 @@ use uuid::Uuid;
 #[path = "java_fields.rs"]
 mod java_fields;
 
+#[path = "environment_ecmascript.rs"]
+mod ecmascript;
 #[path = "environment_program.rs"]
 mod program;
 pub use program::{
     EnvironmentExport, EnvironmentExternalRead, EnvironmentExternalStore, EnvironmentModule,
-    link_environment_modules,
+    link_environment_modules, link_environment_modules_with_resolver,
 };
 
 /// A declaration-qualified storage identity, independent of its read spelling.
@@ -336,6 +338,9 @@ impl ParsedSourceFile {
         if imports_limited {
             output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
         }
+        let ecmascript_exports = matches!(language, "javascript" | "typescript")
+            .then(|| ecmascript::Exports::build(root, source, limits.max_nodes))
+            .transpose()?;
         // Capture permissions belong to the native body, not its read spelling.
         // Build once per prepared procedure rather than walking ancestors per use.
         let mut captures = HashMap::<Uuid, Option<HashSet<String>>>::new();
@@ -780,39 +785,110 @@ impl ParsedSourceFile {
                     });
             }
         }
+        let procedure_spans: HashMap<_, _> = procedures
+            .iter()
+            .filter_map(|p| p.operands.span.map(|s| (p.id, s)))
+            .collect();
+        let implicit_bindings: HashMap<_, _> = procedures
+            .iter()
+            .flat_map(|p| {
+                let receivers = p
+                    .operands
+                    .formals
+                    .iter()
+                    .filter(|f| f.kind == FormalKind::Receiver)
+                    .map(move |f| ((p.id, "this"), f.value));
+                let names = p
+                    .operands
+                    .expressions
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(i, e)| {
+                        if e.span.is_some() {
+                            return None;
+                        }
+                        let ExpressionKind::Name(name) = e.kind else {
+                            return None;
+                        };
+                        let name = p.operands.operand_name(name)?;
+                        matches!(name, "arguments" | "new.target")
+                            .then_some(((p.id, name), ExpressionId(i as u32)))
+                    });
+                receivers.chain(names)
+            })
+            .collect();
         for p in procedures {
             for (i, e) in p.operands.expressions.iter().enumerate() {
                 if checks >= limits.max_checks {
                     break;
                 }
+                checks = checks.saturating_add(1);
                 let value = ValueRef {
                     function: p.id,
                     expression: ExpressionId(i as u32),
                 };
+                if let ExpressionKind::Name(name) = e.kind
+                    && let Some(name) = p.operands.operand_name(name)
+                    && matches!(name, "this" | "arguments" | "new.target")
+                    && let Some(&owner) = scopes.lexical_owners.get(&p.id)
+                    && let Some(&expression) = implicit_bindings.get(&(owner, name))
+                    && (name != "arguments"
+                        || e.span.is_none_or(|at| {
+                            resolve(name, at, language, &lookup, &mut checks, limits.max_checks)
+                                .is_none()
+                        }))
+                {
+                    let from = ValueRef {
+                        function: owner,
+                        expression,
+                    };
+                    if from != value {
+                        if output.transfers.len() >= limits.max_checks {
+                            output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
+                            break;
+                        }
+                        output.transfers.push(EnvironmentTransfer {
+                            binding: EnvironmentBinding {
+                                owner,
+                                declaration: procedure_spans
+                                    .get(&owner)
+                                    .copied()
+                                    .unwrap_or(root_span),
+                            },
+                            from,
+                            to: value,
+                        });
+                    }
+                    continue;
+                }
                 let Some(at) = e.span else { continue };
                 if let Some(&callee) = callable_spans.get(&at)
                     && callee != p.id
                 {
                     output.callables.push(EnvironmentCallable { value, callee });
                 }
-                checks = checks.saturating_add(1);
                 if let ExpressionKind::Member(member) = e.kind
                     && let Some(&base) = e.inputs.slice(&p.operands.inputs).and_then(|s| s.first())
                     && let Some(base_expr) = p.operands.expressions.get(base.0 as usize)
                     && let ExpressionKind::Name(name) = base_expr.kind
                     && let Some(name) = p.operands.operand_name(name)
                     && let Some(base_at) = base_expr.span
-                    && resolve(
-                        name,
-                        base_at,
-                        language,
-                        &lookup,
-                        &mut checks,
-                        limits.max_checks,
-                    )
-                    .is_none()
                     && let Some(import) = program::imported(name, base_at, &imported)
                     && import.name.is_none()
+                    && {
+                        let selected = resolve(
+                            name,
+                            base_at,
+                            language,
+                            &lookup,
+                            &mut checks,
+                            limits.max_checks,
+                        );
+                        match import.binding {
+                            Some(binding) => selected.is_some_and(|d| d.at == binding),
+                            None => selected.is_none(),
+                        }
+                    }
                     && let Some(member) = p.operands.operand_name(member)
                 {
                     output.external_reads.push(EnvironmentExternalRead {
@@ -889,7 +965,11 @@ impl ParsedSourceFile {
                                 .diagnostics
                                 .push(EnvironmentDiagnostic::MissingMemberReceiver(value));
                         }
-                    } else {
+                    } else if !(p.id == module
+                        && ecmascript_exports
+                            .as_ref()
+                            .is_some_and(|exports| exports.snapshot_read(at)))
+                    {
                         reads
                             .entry(EnvironmentBinding {
                                 owner: d.owner,
@@ -944,6 +1024,9 @@ impl ParsedSourceFile {
                 binding,
                 values,
             });
+        }
+        if let Some(exports) = &ecmascript_exports {
+            exports.select(module, &values, &mut output, limits.max_checks);
         }
         if language == "java" {
             java_fields::index(

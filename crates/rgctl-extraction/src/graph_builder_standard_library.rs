@@ -47,6 +47,18 @@ impl GraphBuilder {
         let standard = self.register_standard_callable(call.callable);
         match call.role {
             StandardCallRole::Invocation => self.add_edge(from, standard, EdgeType::Calls),
+            StandardCallRole::Reference => self.add_edge(from, standard, EdgeType::Uses),
+            StandardCallRole::Construction => self.add_edge(from, standard, EdgeType::Instantiates),
+            StandardCallRole::BuiltinCallback { target } => {
+                if relation.relation_type != RelationType::Calls {
+                    return;
+                }
+                // Both endpoints are enum identities registered during Pass 1.
+                // Keep the caller's separate written invocation on the wrapper;
+                // this edge is shared may-call topology, not a native binding.
+                let target = self.register_standard_callable(target);
+                self.add_edge(standard, target, EdgeType::Calls);
+            }
             StandardCallRole::Callback => {
                 if relation.indirect_call
                     || relation.import_call.as_ref().is_some_and(|c| c.unresolved)

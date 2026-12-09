@@ -4,7 +4,7 @@
 //! Plugins enable extraction of symbols, relationships, and complexity metrics from source code.
 
 mod standard_library;
-pub use standard_library::{StandardCall, StandardCallRole, StandardCallable};
+pub use standard_library::{EcmaBuiltin, StandardCall, StandardCallRole, StandardCallable};
 mod ast_handlers;
 mod call_extraction;
 mod dispatch;
@@ -633,6 +633,10 @@ pub struct ImportBinding {
     pub module: Option<Box<str>>,
     /// Original imported member; None denotes a namespace/type/module prefix.
     pub imported: Option<Box<str>>,
+    /// This binding uses a source-proven CommonJS loader convention, including
+    /// require, createRequire, and TypeScript import-equals require bindings.
+    #[serde(default)]
+    pub commonjs: bool,
     /// Callable arity selected by language import syntax, e.g. Elixir only:.
     pub arity: Option<u16>,
     /// Optional repository-relative declaring file known from language syntax.

@@ -79,8 +79,11 @@ impl Fixture {
     }
 }
 
+// Contract: [C13](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c13)
+// Contract: [F7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f7)
+// Layer: call bindings with supplied targets. JavaScript/TypeScript cases verify ordered actual/formal and return/result mappings; extraction and target discovery are outside this fixture.
 #[test]
-fn actual_and_return_edges_are_native_and_position_specific_in_six_languages() {
+fn c13_actual_and_return_edges_are_native_and_position_specific_in_six_languages() {
     for (language, caller, callee) in [
         (
             "java",
@@ -149,8 +152,11 @@ fn actual_and_return_edges_are_native_and_position_specific_in_six_languages() {
     }
 }
 
+// Contract: [C3](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c3)
+// Contract: [C13](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c13)
+// Layer: call bindings with a supplied Member receiver convention. JavaScript/TypeScript cases verify receiver/formal separation; this does not prove method selection or strict/sloppy conversion.
 #[test]
-fn bound_receivers_do_not_shift_ordinary_actuals_in_six_languages() {
+fn c3_bound_receivers_do_not_shift_ordinary_actuals_in_six_languages() {
     for (language, caller, callee, receiver_name) in [
         (
             "java",
@@ -333,8 +339,10 @@ fn python_named_defaults_and_positional_only_keyword_rest_are_distinct() {
     ) && f.formal_name(e.to) == "second"));
 }
 
+// Contract: [F11](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f11)
+// Layer: supplied-target call binding. JavaScript missing/unknown/defined actuals produce the corresponding default transfer; no source-to-target discovery claim.
 #[test]
-fn unknown_ecma_actual_retains_the_default_undefined_alternative() {
+fn f11_unknown_ecma_actual_retains_the_default_undefined_alternative() {
     for (actual, conditional) in [("", Some(false)), ("maybe", Some(true)), ("7", None)] {
         let f = Fixture::new(
             "javascript",
@@ -427,8 +435,11 @@ fn rest_elements_are_membership_edges_not_whole_object_aliases() {
     assert!(!edges.iter().any(|e| e.kind == TransferKind::ActualToFormal));
 }
 
+// Contract: [C13](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c13)
+// Contract: [F7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f7)
+// Layer: supplied-target call bindings. The JavaScript portion distinguishes two source invocation results and their actuals; the multiple-return slot portion is Go-specific.
 #[test]
-fn return_slots_and_repeated_call_results_keep_their_invocation_context() {
+fn c13_return_slots_and_repeated_call_results_keep_their_invocation_context() {
     let f = Fixture::new(
         "go",
         "package demo\nfunc caller(a X,b X)(X,X){return consume(a,b)}",
@@ -515,8 +526,10 @@ fn constructor_result_supplies_this_without_void_return_overwriting_it() {
     )));
 }
 
+// Contract: [F7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f7)
+// Layer: supplied-target call bindings. JavaScript normal fallthrough supplies implicit undefined; the Python bare-return case is separate evidence.
 #[test]
-fn bare_and_fallthrough_returns_produce_language_defined_values() {
+fn f7_bare_and_fallthrough_returns_produce_language_defined_values() {
     for (language, caller, callee, expected) in [
         (
             "python",
@@ -629,8 +642,12 @@ fn missing_source_arity_errors_and_limits_cannot_be_successful_empty_mappings() 
     );
 }
 
+// Contract: [G6](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#g6)
+// Contract: [C13](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#c13)
+// Contract: [F7](../../rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#f7)
+// Layer: supplied-target procedural archive parity for JavaScript. Native bindings survive reload; extraction-cache and source-target selection are separate tests.
 #[test]
-fn archive_view_produces_the_same_transfer_mapping_without_source_access() {
+fn g6_archive_view_produces_the_same_transfer_mapping_without_source_access() {
     let f = Fixture::new(
         "javascript",
         "function caller(a,b){return consume(a,b);}",
