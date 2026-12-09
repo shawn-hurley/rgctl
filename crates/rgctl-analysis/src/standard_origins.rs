@@ -178,6 +178,29 @@ struct CallbackOperands {
     return_partial: bool,
 }
 type SummaryObservationKey = ((Uuid, u32, Uuid, (u8, Uuid, u32)), ValueTransferKey);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CallbackActual {
+    Value(ValueRef),
+    Undefined,
+    Unknown,
+}
+impl CallbackActual {
+    fn source(self) -> BindingSource {
+        match self {
+            Self::Value(value) => BindingSource::Expression(value),
+            Self::Undefined => BindingSource::Implicit(ImplicitValue::Undefined),
+            Self::Unknown => BindingSource::Implicit(ImplicitValue::Unknown),
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SuppliedCallback {
+    target: InvocationTarget,
+    constructor: ValueRef,
+    callback: ValueRef,
+    arguments: Vec<CallbackActual>,
+    unknown_tail: bool,
+}
 /// A language-defined call of a method read from this actual receiver. The
 /// selected method value stays separate from the outer invocation result.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,9 +208,16 @@ struct ReceiverDelegate {
     target: InvocationTarget,
     receiver: ValueRef,
     member: MemoryMember,
+    rejection: Option<CallbackActual>,
 }
 #[derive(Default)]
 pub(super) struct StandardState {
+    supplied_constructors: FxHashMap<ValueRef, Vec<Arc<SuppliedCallback>>>,
+    supplied_ready: FxHashSet<Arc<SuppliedCallback>>,
+    supplied_callbacks: FxHashMap<ValueRef, Vec<Arc<SuppliedCallback>>>,
+    supplied_invocations: FxHashSet<(ValueRef, Arc<SuppliedCallback>)>,
+    supplied_bindings: FxHashSet<(Arc<SuppliedCallback>, CallableValue, Option<usize>)>,
+    supplied_arguments: usize,
     delegate_receivers: FxHashMap<ValueRef, Vec<ReceiverDelegate>>,
     delegate_objects: FxHashMap<(OriginId, MemoryMember), Vec<ReceiverDelegate>>,
     delegate_values: FxHashMap<ValueRef, Vec<ReceiverDelegate>>,
@@ -231,10 +261,15 @@ pub(super) struct StandardState {
     factory_source_bindings: FxHashSet<(Arc<ArrayFactoryInvocation>, CallableValue)>,
 }
 fn receiver_delegate_member(api: StandardCallable) -> Option<&'static str> {
-    static POLICIES: OnceLock<[(StandardCallable, &str); 2]> = OnceLock::new();
+    static POLICIES: OnceLock<[(StandardCallable, &str); 3]> = OnceLock::new();
     POLICIES
         .get_or_init(|| {
             [
+                (
+                    StandardCallable::from_qualified_name("Promise.prototype.catch")
+                        .expect("fixed ECMAScript catalog identity"),
+                    "then",
+                ),
                 (
                     StandardCallable::from_qualified_name("Object.prototype.toLocaleString")
                         .expect("fixed ECMAScript catalog identity"),
@@ -289,6 +324,34 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             self.limit();
             return true;
         }
+        let rejection = if member == "then" {
+            Some(
+                if let Some(actuals) = self.invocation.actuals.get(&target) {
+                    actuals
+                        .arguments
+                        .first()
+                        .map(|&(value, _)| CallbackActual::Value(value))
+                        .unwrap_or(CallbackActual::Undefined)
+                } else {
+                    match call
+                        .arguments
+                        .slice(&cfg.operands.arguments)
+                        .and_then(|arguments| arguments.first())
+                    {
+                        Some(argument) if argument.kind == ArgumentKind::Positional => {
+                            CallbackActual::Value(ValueRef {
+                                function: target.call.caller,
+                                expression: argument.value,
+                            })
+                        }
+                        Some(_) => CallbackActual::Unknown,
+                        None => CallbackActual::Undefined,
+                    }
+                },
+            )
+        } else {
+            None
+        };
         let next = self.field_names.len() as u32;
         let member =
             MemoryMember::Field(*self.field_names.entry(member.to_owned()).or_insert(next));
@@ -296,6 +359,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             target,
             receiver,
             member,
+            rejection,
         };
         if self.standard.delegate_invocations.contains(&invocation) {
             return true;
@@ -443,6 +507,36 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     return;
                 }
                 self.standard.delegate_bindings.insert(key);
+                if let Some(rejection) = invocation.rejection {
+                    let Some(cfg) = self.icfg.get_cfg(invocation.target.call.caller) else {
+                        continue;
+                    };
+                    let Some(call) = cfg
+                        .operands
+                        .calls
+                        .get(invocation.target.call.site.0 as usize)
+                    else {
+                        continue;
+                    };
+                    let result = ValueRef {
+                        function: invocation.target.call.caller,
+                        expression: call.result,
+                    };
+                    self.bind_summary_callback(
+                        InvocationTarget {
+                            call: invocation.target.call,
+                            callee: binding.callee,
+                            receiver: receiver
+                                .map(ReceiverSupply::BoundValue)
+                                .unwrap_or(ReceiverSupply::None),
+                        },
+                        &prefix,
+                        &[CallbackActual::Undefined, rejection],
+                        false,
+                        Some(result),
+                    );
+                    continue;
+                }
                 // Neither API forwards its outer arguments. A bound method
                 // still supplies its captured prefix and bound receiver.
                 self.install_adapted(
@@ -454,6 +548,342 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     false,
                 );
             }
+        }
+    }
+    fn standard_supplied_callback(&mut self, target: InvocationTarget) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            return true;
+        };
+        if call.kind != InvocationKind::Call
+            || !matches!(
+                cfg.operands.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            )
+        {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let (constructor, arguments, unknown_tail) =
+            if let Some(actuals) = self.invocation.actuals.get(&target) {
+                if actuals.constructed {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+                    return true;
+                }
+                (
+                    actuals.receiver,
+                    actuals
+                        .arguments
+                        .iter()
+                        .map(|&(value, _)| value)
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+            } else {
+                let raw = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+                let known = raw
+                    .iter()
+                    .take_while(|argument| argument.kind == ArgumentKind::Positional)
+                    .count();
+                (
+                    call.receiver.map(|expression| ValueRef {
+                        function: target.call.caller,
+                        expression,
+                    }),
+                    raw[..known]
+                        .iter()
+                        .map(|argument| ValueRef {
+                            function: target.call.caller,
+                            expression: argument.value,
+                        })
+                        .collect(),
+                    known != raw.len(),
+                )
+            };
+        // Callback normal/abrupt outcomes need promise payload storage; this
+        // summary binds only invocation actuals, never promise result identity.
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        let (Some(constructor), Some(&callback)) = (constructor, arguments.first()) else {
+            return true;
+        };
+        let invocation = Arc::new(SuppliedCallback {
+            target,
+            constructor,
+            callback,
+            arguments: arguments[1..]
+                .iter()
+                .copied()
+                .map(CallbackActual::Value)
+                .collect(),
+            unknown_tail,
+        });
+        if self
+            .standard
+            .supplied_invocations
+            .contains(&(callback, invocation.clone()))
+        {
+            return true;
+        }
+        if self.standard.supplied_invocations.len() >= self.limits.max_targets
+            || self
+                .standard
+                .supplied_arguments
+                .saturating_add(invocation.arguments.len() + 1)
+                > self.limits.max_facts
+        {
+            self.limit();
+            return true;
+        }
+        self.standard.supplied_arguments += invocation.arguments.len() + 1;
+        self.standard
+            .supplied_invocations
+            .insert((callback, invocation.clone()));
+        self.standard
+            .supplied_constructors
+            .entry(constructor)
+            .or_default()
+            .push(invocation);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&constructor)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                break;
+            }
+            self.queue.push_back((constructor, origin));
+        }
+        true
+    }
+    fn supplied_constructor_value(&mut self, value: ValueRef, binding: CallableValue) {
+        let Some(api) = self.icfg.call_graph().standard_callable(binding.callee) else {
+            return;
+        };
+        static PROMISE: OnceLock<StandardCallable> = OnceLock::new();
+        if api
+            != *PROMISE.get_or_init(|| {
+                StandardCallable::from_qualified_name("Promise")
+                    .expect("fixed ECMAScript catalog identity")
+            })
+            || !matches!(
+                self.callback_bound_arguments(binding),
+                invocation_origins::CallbackBoundArguments::Unbound
+            )
+        {
+            return;
+        }
+        for invocation in self
+            .standard
+            .supplied_constructors
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            if !self.standard.supplied_ready.insert(invocation.clone()) {
+                continue;
+            }
+            self.standard
+                .supplied_callbacks
+                .entry(invocation.callback)
+                .or_default()
+                .push(invocation.clone());
+            let mut origins: Vec<_> = self
+                .facts
+                .get(&invocation.callback)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            origins.sort_by_key(|origin| origin.0);
+            for origin in origins {
+                if !self.step() {
+                    return;
+                }
+                self.queue.push_back((invocation.callback, origin));
+            }
+        }
+    }
+    fn supplied_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        for invocation in self
+            .standard
+            .supplied_callbacks
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            let variants = match self.callback_bound_arguments(binding) {
+                invocation_origins::CallbackBoundArguments::Unbound => {
+                    vec![(None, None, Vec::new())]
+                }
+                invocation_origins::CallbackBoundArguments::Known(variants) => variants
+                    .into_iter()
+                    .map(|(index, bound)| (Some(index), bound.receiver, bound.prefix))
+                    .collect(),
+                invocation_origins::CallbackBoundArguments::Unknown => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.target.call,
+                    ));
+                    continue;
+                }
+            };
+            for (variant, receiver, prefix) in variants {
+                if !self.step() {
+                    return;
+                }
+                let key = (invocation.clone(), binding, variant);
+                if self.standard.supplied_bindings.contains(&key) {
+                    continue;
+                }
+                if self.standard.supplied_bindings.len() >= self.limits.max_targets {
+                    self.limit();
+                    return;
+                }
+                self.standard.supplied_bindings.insert(key);
+                self.bind_summary_callback(
+                    InvocationTarget {
+                        call: invocation.target.call,
+                        callee: binding.callee,
+                        receiver: receiver
+                            .map(ReceiverSupply::BoundValue)
+                            .unwrap_or(ReceiverSupply::None),
+                    },
+                    &prefix,
+                    &invocation.arguments,
+                    invocation.unknown_tail,
+                    None,
+                );
+            }
+        }
+    }
+    fn bind_summary_callback(
+        &mut self,
+        target: InvocationTarget,
+        prefix: &[ValueRef],
+        arguments: &[CallbackActual],
+        unknown_tail: bool,
+        result: Option<ValueRef>,
+    ) {
+        let Some(operands) = self.source_callback_operands(target) else {
+            return;
+        };
+        for formal in operands.formals {
+            if !self.step() {
+                return;
+            }
+            let to = ValueRef {
+                function: target.callee,
+                expression: formal.value,
+            };
+            let (actual, kind) = match formal.kind {
+                FormalKind::Receiver => (
+                    match target.receiver {
+                        ReceiverSupply::BoundValue(value) => CallbackActual::Value(value),
+                        _ => CallbackActual::Undefined,
+                    },
+                    TransferKind::ReceiverToFormal,
+                ),
+                FormalKind::Positional(position) => {
+                    let position = position as usize;
+                    let actual = if let Some(&value) = prefix.get(position) {
+                        CallbackActual::Value(value)
+                    } else {
+                        arguments
+                            .get(position - prefix.len())
+                            .copied()
+                            .unwrap_or(if unknown_tail {
+                                CallbackActual::Unknown
+                            } else {
+                                CallbackActual::Undefined
+                            })
+                    };
+                    let kind = if matches!(actual, CallbackActual::Value(_)) {
+                        TransferKind::ActualToFormal
+                    } else {
+                        TransferKind::ImplicitToFormal
+                    };
+                    (actual, kind)
+                }
+                _ => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                        target,
+                        kind: TransferKind::PossibleSpreadToFormal,
+                    });
+                    continue;
+                }
+            };
+            let default_possible = match actual {
+                CallbackActual::Undefined | CallbackActual::Unknown => true,
+                CallbackActual::Value(value) => {
+                    self.icfg.get_cfg(value.function).is_none_or(|cfg| {
+                        !crate::call_bindings::definitely_defined(
+                            &cfg.operands,
+                            value.expression,
+                            0,
+                        )
+                    })
+                }
+            };
+            if !(actual == CallbackActual::Undefined && formal.default_value.is_some()) {
+                self.summary_transfer(
+                    target,
+                    ValueTransfer {
+                        from: actual.source(),
+                        to,
+                        kind,
+                    },
+                );
+            }
+            if default_possible && let Some(expression) = formal.default_value {
+                self.summary_transfer(
+                    target,
+                    ValueTransfer {
+                        from: BindingSource::Expression(ValueRef {
+                            function: target.callee,
+                            expression,
+                        }),
+                        to,
+                        kind: TransferKind::DefaultToFormal {
+                            evaluation: DefaultEvaluation::Invocation,
+                            conditional: actual != CallbackActual::Undefined,
+                        },
+                    },
+                );
+            }
+        }
+        let Some(result) = result else {
+            return;
+        };
+        if operands.return_partial {
+            self.diagnostic(OriginDiagnostic::UnsupportedTransfer {
+                target,
+                kind: TransferKind::ReturnToResult { position: 0 },
+            });
+            return;
+        }
+        for returned in operands.returns {
+            if !self.step() {
+                return;
+            }
+            self.summary_transfer(
+                target,
+                ValueTransfer {
+                    from: BindingSource::Expression(returned),
+                    to: result,
+                    kind: TransferKind::ReturnToResult { position: 0 },
+                },
+            );
         }
     }
     pub(super) fn standard_library_call(&mut self, target: InvocationTarget) -> bool {
@@ -477,6 +907,15 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             })
         {
             return self.standard_error_cause(target, true);
+        }
+        static TRY: OnceLock<StandardCallable> = OnceLock::new();
+        if api
+            == *TRY.get_or_init(|| {
+                StandardCallable::from_qualified_name("Promise.try")
+                    .expect("fixed ECMAScript catalog identity")
+            })
+        {
+            return self.standard_supplied_callback(target);
         }
         if let Some(member) = receiver_delegate_member(api) {
             return self.standard_receiver_delegate(target, member);
@@ -1638,6 +2077,8 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
     }
     pub(super) fn standard_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        self.supplied_constructor_value(value, binding);
+        self.supplied_callback_value(value, binding);
         self.receiver_delegate_value(value, binding);
         self.array_factory_value(value, binding);
         self.fixed_callback_value(value, binding);
