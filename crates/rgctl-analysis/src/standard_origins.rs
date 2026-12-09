@@ -302,10 +302,15 @@ pub(super) struct StandardState {
     factory_source_bindings: FxHashSet<(Arc<ArrayFactoryInvocation>, CallableValue)>,
 }
 fn receiver_delegate_member(api: StandardCallable) -> Option<&'static str> {
-    static POLICIES: OnceLock<[(StandardCallable, &str); 4]> = OnceLock::new();
+    static POLICIES: OnceLock<[(StandardCallable, &str); 5]> = OnceLock::new();
     POLICIES
         .get_or_init(|| {
             [
+                (
+                    StandardCallable::from_qualified_name("Date.prototype.toJSON")
+                        .expect("fixed ECMAScript catalog identity"),
+                    "toISOString",
+                ),
                 (
                     StandardCallable::from_qualified_name("RegExp.prototype.test")
                         .expect("fixed ECMAScript catalog identity"),
@@ -612,6 +617,55 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                         },
                         &prefix,
                         &[CallbackActual::Undefined, rejection],
+                        false,
+                        Some(result),
+                    );
+                    continue;
+                }
+                static DATE_JSON: OnceLock<StandardCallable> = OnceLock::new();
+                if self
+                    .icfg
+                    .call_graph()
+                    .standard_callable(invocation.target.callee)
+                    == Some(*DATE_JSON.get_or_init(|| {
+                        StandardCallable::from_qualified_name("Date.prototype.toJSON")
+                            .expect("fixed ECMAScript catalog identity")
+                    }))
+                {
+                    // Native receiver cells prove this method value, not the
+                    // preceding ToPrimitive completion or finite-number gate.
+                    // Retain only a qualified possible normal-result branch.
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.target.call,
+                    ));
+                    let Some(cfg) = self.icfg.get_cfg(invocation.target.call.caller) else {
+                        continue;
+                    };
+                    let Some(call) = cfg
+                        .operands
+                        .calls
+                        .get(invocation.target.call.site.0 as usize)
+                    else {
+                        continue;
+                    };
+                    let result = ValueRef {
+                        function: invocation.target.call.caller,
+                        expression: call.result,
+                    };
+                    // Existing callback binding forwards only covered ordinary
+                    // returns. Async/generator body returns stay unknown, while
+                    // receiver/argument evidence is still retained. Outer key
+                    // arguments are not supplied to toISOString.
+                    self.bind_summary_callback(
+                        InvocationTarget {
+                            call: invocation.target.call,
+                            callee: binding.callee,
+                            receiver: receiver
+                                .map(ReceiverSupply::BoundValue)
+                                .unwrap_or(ReceiverSupply::None),
+                        },
+                        &prefix,
+                        &[],
                         false,
                         Some(result),
                     );

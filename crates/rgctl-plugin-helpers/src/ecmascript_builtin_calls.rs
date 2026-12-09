@@ -3174,7 +3174,8 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                                                 | "arrow_function"
                                                 | "object"
                                                 | "array"
-                                        ) =>
+                                        ) || accessor_kind(node) == Some(AccessorKind::Get)
+                                            && value.kind() == "member_expression" =>
                                     {
                                         index
                                             .node_id(value)
@@ -3570,7 +3571,25 @@ impl<'a, 'v> Index<'a, 'v> {
             Descriptor::Accessor {
                 get: Some(getter), ..
             } => match self.getter_returns.get(&getter) {
-                Some(GetterReturn::Value(value)) => self.values[*value],
+                Some(GetterReturn::Value(value)) => {
+                    let returned = self.values[*value];
+                    if self.nodes[*value].node.kind() == "member_expression"
+                        && (!matches!(
+                            returned.kind,
+                            Kind::Builtin(_)
+                                | Kind::Namespace(_)
+                                | Kind::Symbol(_)
+                                | Kind::UniqueSymbol(_)
+                        ) || self
+                            .construction_operand(self.nodes[*value].node, *value)
+                            .ok()
+                            != Some(returned))
+                    {
+                        Value::UNKNOWN
+                    } else {
+                        returned
+                    }
+                }
                 Some(GetterReturn::Undefined) => Value {
                     kind: Kind::Undefined,
                     root: None,
@@ -5547,7 +5566,17 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
     ) -> Vec<Node<'a>> {
         let name = api.qualified_name();
         let construction = name == "RegExp";
+        let delegate = match name {
+            "String.prototype.match" => Some("match"),
+            "String.prototype.search" => Some("search"),
+            "String.prototype.split" => Some("split"),
+            "String.prototype.matchAll" => Some("matchAll"),
+            _ => None,
+        };
+        let regexp_string = name == "RegExp.prototype.toString";
         if !construction
+            && delegate.is_none()
+            && !regexp_string
             && !matches!(
                 name,
                 "String.prototype.includes"
@@ -5589,6 +5618,140 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             _ => None,
         };
         let mut targets = Vec::new();
+        if delegate.is_some() || regexp_string {
+            let receiver = adapted_receiver.or_else(|| {
+                call.child_by_field_name("function")
+                    .map(crate::ecmascript_receivers::unparen)
+                    .and_then(|callee| callee.child_by_field_name("object"))
+            });
+            let receiver = receiver
+                .map(|receiver| index.value(receiver))
+                .unwrap_or(Value {
+                    kind: Kind::Undefined,
+                    root: None,
+                });
+            if receiver.kind.is_nullish() {
+                return targets;
+            }
+            if regexp_string {
+                if matches!(
+                    index.coercion_value_return(receiver),
+                    CoercionReturn::Primitive(_) | CoercionReturn::Symbol(_)
+                ) {
+                    return targets;
+                }
+                let class = context(receiver);
+                for property in ["source", "flags"] {
+                    let (value, abrupt) = self.source_property_get(
+                        receiver,
+                        &Key::Name(Cow::Borrowed(property)),
+                        at,
+                        class.and_then(|(class, _)| index.node_id(class)),
+                        class.and_then(|(_, masks)| masks),
+                        &mut targets,
+                    );
+                    if abrupt {
+                        break;
+                    }
+                    let (effects, outcome) =
+                        self.primitive_effects(value, at, true, context(value));
+                    targets.extend(effects);
+                    // Unlike construction, source conversion precedes flags Get.
+                    if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
+                        break;
+                    }
+                }
+            } else if let Some(symbol) = delegate {
+                let pattern = argument(0);
+                let class = context(pattern);
+                let class_id = class.and_then(|(class, _)| index.node_id(class));
+                let masks = class.and_then(|(_, masks)| masks);
+                if symbol == "matchAll" && !pattern.kind.is_nullish() {
+                    let (regexp, abrupt) = self.is_regexp(pattern, at, class, &mut targets);
+                    if abrupt {
+                        return targets;
+                    }
+                    if regexp != Some(false) {
+                        let valid = if let Some(global) = index.literal_regexp_global(pattern, at) {
+                            Some(global)
+                        } else {
+                            let (flags, abrupt) = self.source_property_get(
+                                pattern,
+                                &Key::Name(Cow::Borrowed("flags")),
+                                at,
+                                class_id,
+                                masks,
+                                &mut targets,
+                            );
+                            if abrupt || flags.kind.is_nullish() {
+                                Some(false)
+                            } else {
+                                let (effects, outcome) =
+                                    self.primitive_effects(flags, at, true, context(flags));
+                                targets.extend(effects);
+                                match outcome {
+                                    CoercionReturn::Abrupt | CoercionReturn::Symbol(_) => {
+                                        Some(false)
+                                    }
+                                    CoercionReturn::Primitive(Some(value)) => {
+                                        index.string_contains_global(value)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        // Failed validation only eliminates the IsRegExp=true
+                        // path; an unknown matcher retains its false alternative.
+                        if regexp == Some(true) && valid == Some(false) {
+                            return targets;
+                        }
+                    }
+                }
+                let mut fallback = true;
+                if !pattern.kind.is_nullish() {
+                    let key = Key::Symbol(symbol);
+                    let (method, abrupt) =
+                        self.source_property_get(pattern, &key, at, class_id, masks, &mut targets);
+                    if abrupt {
+                        return targets;
+                    }
+                    if !method.kind.is_nullish() {
+                        match self.callable_value(method, 0) {
+                            CallableProof::Unknown => {}
+                            _ => {
+                                self.source_method_result(method, at, &mut targets);
+                                fallback = false;
+                            }
+                        }
+                    }
+                }
+                if fallback {
+                    let (effects, outcome) =
+                        self.primitive_effects(receiver, at, true, context(receiver));
+                    targets.extend(effects);
+                    if !matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
+                        let mut convert_pattern = true;
+                        if symbol == "split" && (definite > 1 || definite == arguments.len()) {
+                            let limit = argument(1);
+                            let (effects, outcome) =
+                                self.primitive_effects(limit, at, false, context(limit));
+                            targets.extend(effects);
+                            convert_pattern = !index
+                                .numeric_conversion_abrupt(outcome, NumericConversion::Number);
+                        }
+                        if convert_pattern {
+                            let (effects, _) =
+                                self.primitive_effects(pattern, at, true, context(pattern));
+                            targets.extend(effects);
+                        }
+                    }
+                }
+            }
+            targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
+            targets.dedup_by_key(|node| node.id());
+            return targets;
+        }
+
         if !construction {
             let receiver = adapted_receiver.or_else(|| {
                 call.child_by_field_name("function")
@@ -6284,6 +6447,26 @@ impl<'a, 'v> Index<'a, 'v> {
                 value = initializer;
                 continue;
             }
+            if record.node.kind() == "member_expression"
+                && matches!(
+                    self.values[value].kind,
+                    Kind::Builtin(_) | Kind::Namespace(_) | Kind::Symbol(_) | Kind::UniqueSymbol(_)
+                )
+                && self.construction_operand(record.node, at).ok() == Some(self.values[value])
+            {
+                // Canonical metadata alone does not establish receiver lifetime.
+                // Continue the same readiness proof at the actual callback/API
+                // context, preserving captured and uninitialized alias guards.
+                let Some(receiver) = record
+                    .node
+                    .child_by_field_name("object")
+                    .and_then(|receiver| self.node_id(receiver))
+                else {
+                    return false;
+                };
+                value = receiver;
+                continue;
+            }
             if matches!(
                 self.values[value].kind,
                 Kind::Symbol(_) | Kind::UniqueSymbol(_)
@@ -6688,6 +6871,60 @@ impl<'a, 'v> Index<'a, 'v> {
             return Ok(None);
         };
         Ok(prototype(api.qualified_name()).map(|brand| (brand, id)))
+    }
+    // A literal's public flags getter is source-free only while every actual
+    // flag accessor and the flags property itself retain their intrinsic slots.
+    fn literal_regexp_global(&self, value: Value, at: usize) -> Option<bool> {
+        let Root::Node(id) = value.root? else {
+            return None;
+        };
+        let node = self.nodes[id].node;
+        if node.kind() != "regex" || node.has_error() {
+            return None;
+        }
+        for property in [
+            "flags",
+            "hasIndices",
+            "global",
+            "ignoreCase",
+            "multiline",
+            "dotAll",
+            "unicode",
+            "unicodeSets",
+            "sticky",
+        ] {
+            let key = Key::Name(Cow::Borrowed(property));
+            if !matches!(self.property(value, &key, at, false), PropertyLookup::Fallback(fallback) if fallback == value)
+                || !matches!(self.property(Value::proto(Proto::RegExp), &key, at, false), PropertyLookup::Fallback(fallback) if fallback == Value::proto(Proto::RegExp))
+            {
+                return None;
+            }
+        }
+        let flags = node
+            .child_by_field_name("flags")
+            .map(|flags| text(flags, self.source))
+            .unwrap_or("");
+        (flags.len() <= 8 && flags.bytes().all(|flag| b"dgimsuvy".contains(&flag)))
+            .then(|| flags.contains('g'))
+    }
+    fn string_contains_global(&self, value: Value) -> Option<bool> {
+        if let Some(Root::Node(id)) = value.root {
+            let node = self.nodes[id].node;
+            if matches!(node.kind(), "string" | "template_string") {
+                return self.string_key(node).map(|string| string.contains('g'));
+            }
+        }
+        // ToString of a known non-string primitive never introduces 'g'.
+        if value.kind.is_nullish()
+            || numeric_global(value).is_some()
+            || matches!(
+                value.kind,
+                Kind::Unsigned(_) | Kind::Instance(Proto::Number | Proto::BigInt | Proto::Boolean)
+            )
+        {
+            return Some(false);
+        }
+        None
     }
     fn regexp_brand(&self, value: Value) -> Option<bool> {
         if matches!(value.root, Some(Root::Node(id)) if self.nodes[id].node.kind() == "regex") {
