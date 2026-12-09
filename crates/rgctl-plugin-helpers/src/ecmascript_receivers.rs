@@ -10,16 +10,7 @@ fn text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
 }
 pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
     for _ in 0..64 {
-        if !matches!(
-            node.kind(),
-            "parenthesized_expression" | "instantiation_expression"
-        ) {
-            break;
-        }
-        let Some(inner) = node
-            .child_by_field_name("function")
-            .or_else(|| node.named_child(0))
-        else {
+        let Some(inner) = crate::ecmascript::runtime_wrapper_operand(node) else {
             break;
         };
         node = inner;

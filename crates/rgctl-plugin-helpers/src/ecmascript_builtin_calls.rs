@@ -977,6 +977,7 @@ fn runtime_value(node: Node<'_>) -> bool {
             | "satisfies_expression"
             | "non_null_expression"
             | "type_assertion"
+            | "instantiation_expression"
             | "call_expression"
             | "new_expression"
     ) {
@@ -2166,8 +2167,8 @@ impl<'a, 'v> Index<'a, 'v> {
             | "as_expression"
             | "satisfies_expression"
             | "non_null_expression"
-            | "type_assertion" => node
-                .named_child(node.named_child_count().saturating_sub(1))
+            | "type_assertion"
+            | "instantiation_expression" => crate::ecmascript::runtime_wrapper_operand(node)
                 .map(|n| self.value(n))
                 .unwrap_or(Value::UNKNOWN),
             "member_expression" | "subscript_expression" => {

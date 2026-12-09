@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallBinding, CallNamespace, LanguageSemantics};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 41,
+    version: 42,
     ..LanguageSemantics::new(
         "typescript",
         CallNamespace::Values,

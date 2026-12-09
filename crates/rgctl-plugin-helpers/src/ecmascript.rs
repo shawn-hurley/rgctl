@@ -1378,3 +1378,24 @@ pub fn native_source_projection(
 ) -> NativeSourceProjection {
     crate::ecmascript_builtin_calls::native_source_projection(root, source, semantics)
 }
+
+/// The runtime operand of a grouping or erased ECMAScript value wrapper.
+/// This is one CST step; consumers retain their existing bounded traversal.
+/// Await and executable expressions are deliberately not transparent here.
+pub fn runtime_wrapper_operand(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    let runtime = |child: &Node<'_>| {
+        child.kind() != "comment" && !crate::ecmascript_builtin_calls::erased_type(*child)
+    };
+    match node.kind() {
+        "instantiation_expression" => node
+            .child_by_field_name("function")
+            .or_else(|| node.named_children(&mut cursor).find(runtime)),
+        "parenthesized_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "non_null_expression" => node.named_children(&mut cursor).find(runtime),
+        "type_assertion" => node.named_children(&mut cursor).filter(runtime).last(),
+        _ => None,
+    }
+}

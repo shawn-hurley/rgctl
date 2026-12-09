@@ -1873,9 +1873,13 @@ impl<'a> Lowerer<'a> {
             inputs.push(self.expression(consequence, depth + 1)?);
             inputs.push(self.expression(alternative, depth + 1)?);
             ExpressionKind::Conditional { condition }
-        } else if let Some(value) = asserted_value(node) {
+        } else if let Some(value) = asserted_value(node, self.facts.language) {
             inputs.push(self.expression(value, depth + 1)?);
-            ExpressionKind::AssertedValue
+            if kind == "parenthesized_expression" {
+                ExpressionKind::Parenthesized
+            } else {
+                ExpressionKind::AssertedValue
+            }
         } else if matches!(kind, "composite_literal" | "struct_expression")
             || native_struct_constructor(node, self.facts.language).is_some()
         {
@@ -2581,7 +2585,15 @@ fn branch_value(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn asserted_value(node: Node<'_>) -> Option<Node<'_>> {
+fn asserted_value(node: Node<'_>, language: OperandLanguage) -> Option<Node<'_>> {
+    if matches!(
+        language,
+        OperandLanguage::JavaScript | OperandLanguage::TypeScript
+    ) && let Some(value) = rgctl_plugin_helpers::ecmascript::runtime_wrapper_operand(node)
+    {
+        return Some(value);
+    }
+
     match node.kind() {
         "cast_expression" => node.child_by_field_name("value"),
         "type_assertion_expression" => node.child_by_field_name("operand"),
