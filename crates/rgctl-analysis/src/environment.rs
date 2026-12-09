@@ -502,6 +502,42 @@ impl ParsedSourceFile {
                     .push(EnvironmentDiagnostic::MissingCallableDefinition(node_span));
             }
 
+            // ECMAScript classes are lexical object values with a real native
+            // producer; they must not enter the ordinary function-callable list.
+            if matches!(language, "javascript" | "typescript")
+                && matches!(
+                    node.kind(),
+                    "class_declaration" | "abstract_class_declaration"
+                )
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                let owner = scopes.owner(node.parent().unwrap_or(root));
+                let (scope, field) = scopes.scope(node, false);
+                let text = name.utf8_text(source)?.to_owned();
+                let at = span(name)?;
+                seen.insert(at);
+                decls.push(Declaration {
+                    name: text.clone(),
+                    scope,
+                    visibility: None,
+                    function_declaration: false,
+                    owner,
+                    at,
+                    field,
+                    class: scopes.class(node),
+                });
+                writes.push(Write {
+                    name: text,
+                    at,
+                    rhs: node_span,
+                    owner,
+                    declare: true,
+                    scope,
+                    field,
+                    class: scopes.class(node),
+                });
+            }
+
             if ids.get(&node_span).is_some_and(|id| *id != module)
                 && !is_class(node.kind())
                 && let Some(name) = node.child_by_field_name("name")

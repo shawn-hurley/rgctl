@@ -191,6 +191,36 @@ impl CfgBuilder<'_> {
         scope
     }
 
+    /// A class's internal lexical binding and its completed outer declaration
+    /// share the actual class producer, but occupy distinct native local slots.
+    pub(super) fn capture_ecma_class_value(&mut self, class: Node<'_>, scoped: &str) -> Result<()> {
+        let value = self
+            .operand_anchors
+            .values
+            .get(&(
+                checked_index(class.start_byte())?,
+                checked_index(class.end_byte())?,
+            ))
+            .copied();
+        let slot = self.operand_slot(scoped)?;
+        let statement = self.operand_statement()?;
+        self.cfg.operands.local_writes.push(LocalWriteFact {
+            slot,
+            value,
+            statement,
+        });
+        if value.is_none() {
+            self.cfg.operands.diagnostics.push(OperandDiagnostic {
+                span: OperandSpan {
+                    start: checked_index(class.start_byte())?,
+                    end: checked_index(class.end_byte())?,
+                },
+                kind: OperandDiagnosticKind::LocalWriteShape,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn capture_local_writes(
         &mut self,
         node: Node<'_>,

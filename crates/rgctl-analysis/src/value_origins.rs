@@ -742,6 +742,34 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             if !self.step() {
                 return;
             }
+            if matches!(
+                cfg.operands.language,
+                OperandLanguage::JavaScript | OperandLanguage::TypeScript
+            ) && expression.kind == ExpressionKind::Computation
+                && let Some(span) = expression.span
+                && let Some(type_id) = self
+                    .icfg
+                    .call_graph()
+                    .source_class(function, span.start, span.end)
+            {
+                // The real class declaration is an opaque object value, never
+                // an ordinary function body or an alias of its initializer.
+                if self.lookup.source_classes.len() >= self.limits.max_facts
+                    && !self.lookup.source_classes.contains(&type_id)
+                {
+                    self.limit();
+                    return;
+                }
+                self.lookup.source_classes.insert(type_id);
+                self.constructor_candidate(ConstructorCandidate {
+                    value: ValueRef {
+                        function,
+                        expression: ExpressionId(index as u32),
+                    },
+                    type_id,
+                    callee: None,
+                });
+            }
             if let ExpressionKind::Projection { position } = expression.kind
                 && let Some(&source) = expression
                     .inputs

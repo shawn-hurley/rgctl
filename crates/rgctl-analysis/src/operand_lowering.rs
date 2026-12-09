@@ -356,6 +356,8 @@ pub(crate) fn lower_operand_roots(
             "class" | "class_declaration" | "abstract_class_declaration"
         ) {
             let class = lowerer.expression(node, 0)?;
+            lowerer.ecma_static_receiver = Some(class);
+            lowerer.ecmascript_static_field_values(node, class)?;
             stack.extend(
                 ecma_class_evaluation_roots(node)
                     .into_iter()
@@ -1569,6 +1571,66 @@ impl<'a> Lowerer<'a> {
         Ok(Some(kind))
     }
 
+    /// Static field stores retain the actual class and initializer-result
+    /// operands. Instance fields remain deferred to construction lowering.
+    fn ecmascript_static_field_values(
+        &mut self,
+        class: Node<'_>,
+        receiver: ExpressionId,
+    ) -> Result<()> {
+        let Some(body) = class.child_by_field_name("body") else {
+            return Ok(());
+        };
+        let mut cursor = body.walk();
+        for field in body.named_children(&mut cursor) {
+            if !matches!(field.kind(), "field_definition" | "public_field_definition")
+                || !field
+                    .children(&mut field.walk())
+                    .any(|token| token.kind() == "static")
+            {
+                continue;
+            }
+            let (Some(key), Some(initializer)) = (
+                field
+                    .child_by_field_name("property")
+                    .or_else(|| field.child_by_field_name("name")),
+                field.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            let computed = key.kind() == "computed_property_name";
+            let key = if computed {
+                key.named_child(0).unwrap_or(key)
+            } else {
+                key
+            };
+            let member = if !computed && matches!(key.kind(), "identifier" | "property_identifier")
+            {
+                self.node_name(key)?
+            } else if key.kind() == "string"
+                && let Some(name) = key
+                    .utf8_text(self.source)
+                    .ok()
+                    .and_then(rgctl_plugin_helpers::ecmascript::module_string_value)
+            {
+                let id = OperandNameId(checked_operand_index(self.facts.names.len())?);
+                self.facts.names.push(name);
+                id
+            } else {
+                // No private/public conflation or guessed computed key.
+                self.diagnostic(field, OperandDiagnosticKind::InvocationShape)?;
+                continue;
+            };
+            let value = self.expression(initializer, 0)?;
+            self.facts.field_writes.push(FieldWriteFact {
+                receiver,
+                member,
+                value,
+            });
+        }
+        Ok(())
+    }
+
     // Keep JS/TS-only cursor and member temporaries off every recursive
     // expression frame, including constrained workers lowering other languages.
     #[inline(never)]
@@ -1656,6 +1718,16 @@ impl<'a> Lowerer<'a> {
         {
             inputs.push(class);
             ExpressionKind::Parenthesized
+        } else if matches!(
+            self.facts.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) && matches!(
+            kind,
+            "class" | "class_declaration" | "abstract_class_declaration"
+        ) {
+            // Class object identity is supplied by the exact typed graph
+            // declaration. Its initializer inputs never alias that object.
+            ExpressionKind::Computation
         } else if self.is_callable_boundary(node) {
             self.diagnostic(node, OperandDiagnosticKind::NestedCallable)?;
             ExpressionKind::Unknown

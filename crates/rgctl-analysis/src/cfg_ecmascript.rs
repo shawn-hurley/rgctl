@@ -158,9 +158,52 @@ impl<'a> CfgBuilder<'a> {
         if self.ecma_evaluated.contains(&class.id()) {
             return Ok(());
         }
-        for (root, _) in crate::operands::ecma_class_evaluation_roots(class) {
+        // Reserve the lexical binding before evaluating class roots so a TDZ
+        // read cannot resolve to an outer same-named class. Its producer is
+        // installed only after class evaluation reaches normal completion.
+        let class_name = class
+            .child_by_field_name("name")
+            .map(|name| name.utf8_text(source))
+            .transpose()?;
+        let declaration = if matches!(
+            class.kind(),
+            "class_declaration" | "abstract_class_declaration"
+        ) {
+            class_name.map(|name| self.bind_local(name))
+        } else {
+            None
+        };
+        // ClassDefinitionEvaluation creates a distinct inner name binding.
+        // Heritage and computed keys see its TDZ; static roots see the actual
+        // class value even before the outer declaration completes.
+        self.push_scope_frame();
+        let inner = class_name.map(|name| {
+            // A named class expression has no outer declaration to force a
+            // shadow suffix. Always use the existing class-initializer slot
+            // convention so its private name cannot leak after this scope.
+            let scoped = format!("{name}#class-initializer:{}", class.start_byte());
+            if let Some(scope) = self.scope_frames.last_mut() {
+                scope.insert(name.to_owned(), scoped.clone());
+            }
+            scoped
+        });
+        let mut inner_initialized = false;
+        for (root, static_) in crate::operands::ecma_class_evaluation_roots(class) {
             if !self.flow_active {
                 break;
+            }
+            if static_ && !inner_initialized {
+                if let Some(name) = &inner {
+                    self.capture_ecma_class_value(class, name)?;
+                    self.add_statement_to_current(Statement {
+                        kind: StatementKind::Declaration,
+                        line: class.start_position().row + 1,
+                        text: "class inner binding".into(),
+                        defined_vars: smallvec::smallvec![DefVar::Local(name.clone())],
+                        used_vars: SmallVec::new(),
+                    });
+                }
+                inner_initialized = true;
             }
             if is_block_like(root.kind()) {
                 self.visit_block(root, source)?;
@@ -170,6 +213,20 @@ impl<'a> CfgBuilder<'a> {
                     self.add_statement(root, source, StatementKind::Expression)?;
                 }
             }
+        }
+        self.pop_scope_frame();
+        if self.flow_active
+            && let Some(name) = declaration
+        {
+            self.capture_ecma_class_value(class, &name)?;
+            let defined_vars = smallvec::smallvec![DefVar::Local(name)];
+            self.add_statement_to_current(Statement {
+                kind: StatementKind::Declaration,
+                line: class.start_position().row + 1,
+                text: "class".into(),
+                defined_vars,
+                used_vars: SmallVec::new(),
+            });
         }
         self.ecma_evaluated.insert(class.id());
         Ok(())

@@ -72,6 +72,11 @@ pub struct CallGraph {
     /// Sparse: ordinary source functions do not acquire another metadata column.
     standard_callables: FxHashMap<Uuid, StandardCallable>,
 
+    /// Source owners and class declarations projected once from typed graph nodes.
+    /// File IDs intern paths; exact spans never depend on presentation names.
+    source_owner_files: FxHashMap<Uuid, u32>,
+    source_classes: FxHashMap<(u32, u32, u32), Option<Uuid>>,
+
     /// Call-site metadata for each outgoing edge instance
     call_edge_meta: Vec<Vec<CallEdgeMeta>>,
 
@@ -135,6 +140,52 @@ impl CallGraph {
         let mut file_paths = Vec::with_capacity(node_count);
         let mut line_numbers = vec![0; node_count];
         let mut parameters = Vec::with_capacity(node_count);
+        let mut source_files = HashMap::<String, u32>::new();
+        let mut source_owner_files = FxHashMap::default();
+        let mut source_classes = FxHashMap::default();
+
+        // Index real class declarations before functions, so owners in files
+        // without classes acquire no extra per-function projection state.
+        for id in backend.find_node_ids_by_type(NodeType::Class)? {
+            backend.with_node(id, |node| {
+                let (Some(path), Some(start), Some(end)) =
+                    (node.file_path.as_deref(), node.start_byte, node.end_byte)
+                else {
+                    return;
+                };
+                if start >= end {
+                    return;
+                }
+                let file = if let Some(&file) = source_files.get(path) {
+                    file
+                } else {
+                    let file = source_files.len() as u32;
+                    source_files.insert(path.to_owned(), file);
+                    file
+                };
+                source_owner_files.insert(id, file);
+                source_classes
+                    .entry((file, start, end))
+                    .and_modify(|previous| {
+                        if *previous != Some(id) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(id));
+            })?;
+        }
+        // Module CFG owners are typed File IDs rather than function IDs.
+        for id in backend.find_node_ids_by_type(NodeType::File)? {
+            backend.with_node(id, |node| {
+                if let Some(file) = node
+                    .file_path
+                    .as_deref()
+                    .and_then(|path| source_files.get(path))
+                {
+                    source_owner_files.insert(id, *file);
+                }
+            })?;
+        }
 
         for (index, &func_id) in function_ids.iter().enumerate() {
             id_to_index.insert(func_id, index as u32);
@@ -142,6 +193,13 @@ impl CallGraph {
 
             let found = backend
                 .with_node(func_id, |node| {
+                    if let Some(file) = node
+                        .file_path
+                        .as_deref()
+                        .and_then(|path| source_files.get(path))
+                    {
+                        source_owner_files.insert(func_id, *file);
+                    }
                     names.push(node.name.to_string());
                     file_paths.push(node.file_path.clone().unwrap_or_default().to_string());
                     line_numbers[index] = node.start_line.unwrap_or(0);
@@ -218,9 +276,20 @@ impl CallGraph {
             parameters,
             call_edge_meta,
             standard_callables,
+            source_owner_files,
+            source_classes,
             nodes_cache: None,
             edges_cache: None,
         })
+    }
+
+    /// Exact source declaration identity, qualified by its actual CFG owner.
+    pub(crate) fn source_class(&self, owner: Uuid, start: u32, end: u32) -> Option<Uuid> {
+        let file = *self.source_owner_files.get(&owner)?;
+        self.source_classes
+            .get(&(file, start, end))
+            .copied()
+            .flatten()
     }
 
     /// Typed synthetic identity captured before presentation columns can change.

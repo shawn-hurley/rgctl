@@ -93,6 +93,7 @@ fn native_callable_member_value(
 
 #[derive(Default)]
 pub(super) struct LookupState {
+    pub(super) source_classes: HashSet<Uuid>,
     constructors: HashMap<OriginId, HashSet<ConstructorValue>>,
     invocations: HashMap<ValueRef, Vec<CallRef>>,
     instances: HashMap<ValueRef, Vec<ValueRef>>,
@@ -285,6 +286,19 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 if let Some(cfg) = self.icfg.get_cfg(call.caller)
                     && let Some(site) = cfg.operands.calls.get(call.site.0 as usize)
                 {
+                    // Source class values have [[Construct]], but ordinary
+                    // invocation throws. Keep other language/type conventions
+                    // unchanged; no default constructor body is invented.
+                    if self.lookup.source_classes.contains(&constructor.type_id)
+                        && matches!(
+                            cfg.operands.language,
+                            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+                        )
+                        && site.kind != InvocationKind::Construction
+                    {
+                        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
+                        continue;
+                    }
                     self.construction(
                         ValueRef {
                             function: call.caller,
