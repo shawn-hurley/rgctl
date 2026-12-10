@@ -653,6 +653,8 @@ struct Index<'a, 'v> {
     changed_bindings: HashSet<Span>,
     changes: Changes<'a>,
     dependents: Vec<Vec<usize>>,
+    // Sparse direct return-expression notifications, deduplicated across solves.
+    return_dependencies: HashSet<(usize, usize)>,
     arguments: HashMap<usize, Vec<usize>>,
     array_items: HashMap<usize, Vec<usize>>,
     property_writes: HashMap<(Root, Key<'a>), Vec<PropertyWrite>>,
@@ -675,6 +677,24 @@ fn accessor_kind(node: Node<'_>) -> Option<AccessorKind> {
             "set" => Some(AccessorKind::Set),
             _ => None,
         })
+}
+// Erased wrappers retain their actual expression identity but add no execution.
+// No call, member, construction, await or branch body is interpreted here.
+fn simple_return_value(node: Node<'_>) -> bool {
+    matches!(
+        crate::ecmascript_receivers::unparen(node).kind(),
+        "identifier"
+            | "undefined"
+            | "number"
+            | "string"
+            | "true"
+            | "false"
+            | "null"
+            | "function_expression"
+            | "arrow_function"
+            | "object"
+            | "array"
+    )
 }
 // A local literal initializer cannot invoke user code or read a TDZ binding.
 fn primitive_local_declaration<'a>(
@@ -2240,12 +2260,92 @@ impl<'a, 'v> Index<'a, 'v> {
                             Function::AsyncGenerator => {
                                 Value::node(Kind::Instance(Proto::AsyncGenerator), id)
                             }
+                            Function::Ordinary | Function::Arrow => {
+                                self.constant_callable_return(id)
+                            }
                             _ => Value::UNKNOWN,
                         }
                     }
                     _ if construction => Value::node(Kind::Unknown, id),
                     _ => Value::UNKNOWN,
                 }
+            }
+            _ => Value::UNKNOWN,
+        }
+    }
+    fn call_entry_abrupt(&self, at: usize) -> bool {
+        let call = self.nodes[at].node;
+        let callee = call.child_by_field_name(if call.kind() == "new_expression" {
+            "constructor"
+        } else {
+            "function"
+        });
+        if callee.is_some_and(|callee| self.construction_operand(callee, at).is_err()) {
+            return true;
+        }
+        self.arguments.get(&at).is_some_and(|arguments| {
+            arguments.iter().any(|&id| {
+                let node = self.nodes[id].node;
+                let operand = if node.kind() == "spread_element" {
+                    node.named_children(&mut node.walk())
+                        .find(|child| child.kind() != "comment")
+                } else {
+                    Some(node)
+                };
+                operand.is_some_and(|operand| self.construction_operand(operand, at).is_err())
+            })
+        })
+    }
+    fn source_return_operand(&self, at: usize) -> Option<(usize, usize)> {
+        let call = self.nodes[at].node;
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let callee = self.child_value(call, "function");
+        let Kind::Function(kind @ (Function::Ordinary | Function::Arrow)) = callee.kind else {
+            return None;
+        };
+        let Root::Node(function) = callee.root? else {
+            return None;
+        };
+        // A bind call or deferred result root is not an actual source body.
+        if source_function(self.nodes[function].node) != Some(kind) {
+            return None;
+        }
+        let &GetterReturn::Value(returned) = self.getter_returns.get(&function)? else {
+            return None;
+        };
+        simple_return_value(self.nodes[returned].node).then_some((function, returned))
+    }
+    fn constant_callable_return(&self, at: usize) -> Value {
+        let Some((function, returned)) = self.source_return_operand(at) else {
+            return Value::UNKNOWN;
+        };
+        let call = self.nodes[at].node;
+        let Some(callee) = call
+            .child_by_field_name("function")
+            .and_then(|callee| self.node_id(callee))
+        else {
+            return Value::UNKNOWN;
+        };
+        let direct = crate::ecmascript_receivers::unparen(self.nodes[callee].node)
+            == self.nodes[function].node;
+        if (!direct && !self.constant_value_ready(callee, at))
+            || self.call_entry_abrupt(at)
+            || !self.constant_return_ready(returned, self.nodes[function].node.start_byte(), at)
+        {
+            return Value::UNKNOWN;
+        }
+        let value = self.values[returned];
+        match (value.kind, value.root) {
+            (Kind::Function(kind), Some(Root::Node(source)))
+                if source_function(self.nodes[source].node) == Some(kind)
+                    && self.nodes[source].execution_owner
+                        != Some(self.nodes[function].node.start_byte()) =>
+            {
+                // A definition root identifies a stable preexisting callable,
+                // not a fresh function object created by this factory entry.
+                value
             }
             _ => Value::UNKNOWN,
         }
@@ -2262,6 +2362,13 @@ impl<'a, 'v> Index<'a, 'v> {
         let mut queued = vec![true; self.nodes.len()];
         while let Some(id) = queue.pop_front() {
             queued[id] = false;
+            // A return producer can change without changing its function's
+            // callable identity. Notify this actual invocation directly.
+            if let Some((_, returned)) = self.source_return_operand(id)
+                && self.return_dependencies.insert((returned, id))
+            {
+                self.dependents[returned].push(id);
+            }
             let value = self.evaluate(id, ignore);
             if self.values[id] == value {
                 continue;
@@ -3115,6 +3222,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             changed_bindings: HashSet::new(),
             changes: Changes::default(),
             dependents: vec![Vec::new(); len],
+            return_dependencies: HashSet::new(),
             arguments: HashMap::new(),
             array_items: HashMap::new(),
             property_writes: HashMap::new(),
@@ -3161,21 +3269,9 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                                 match statement.named_child(0) {
                                     None => GetterReturn::Undefined,
                                     Some(value)
-                                        if matches!(
-                                            value.kind(),
-                                            "identifier"
-                                                | "undefined"
-                                                | "number"
-                                                | "string"
-                                                | "true"
-                                                | "false"
-                                                | "null"
-                                                | "function_expression"
-                                                | "arrow_function"
-                                                | "object"
-                                                | "array"
-                                        ) || accessor_kind(node) == Some(AccessorKind::Get)
-                                            && value.kind() == "member_expression" =>
+                                        if simple_return_value(value)
+                                            || accessor_kind(node) == Some(AccessorKind::Get)
+                                                && value.kind() == "member_expression" =>
                                     {
                                         index
                                             .node_id(value)
@@ -3866,31 +3962,10 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
     /// entry to the API. Unknown effects stay qualified; this does not execute
     /// calls, expand spreads, or suppress independent evaluation-prefix edges.
     pub(crate) fn call_entry_abrupt(&self, call: Node<'a>) -> bool {
-        let Some(index) = self.index.as_ref() else {
-            return false;
-        };
-        let Some(at) = index.node_id(call) else {
-            return false;
-        };
-        let callee = call.child_by_field_name(if call.kind() == "new_expression" {
-            "constructor"
-        } else {
-            "function"
-        });
-        if callee.is_some_and(|callee| index.construction_operand(callee, at).is_err()) {
-            return true;
-        }
-        index.arguments.get(&at).is_some_and(|arguments| {
-            arguments.iter().any(|&id| {
-                let node = index.nodes[id].node;
-                let operand = if node.kind() == "spread_element" {
-                    node.named_children(&mut node.walk())
-                        .find(|child| child.kind() != "comment")
-                } else {
-                    Some(node)
-                };
-                operand.is_some_and(|operand| index.construction_operand(operand, at).is_err())
-            })
+        self.index.as_ref().is_some_and(|index| {
+            index
+                .node_id(call)
+                .is_some_and(|at| index.call_entry_abrupt(at))
         })
     }
     pub(crate) fn unreported_invocation(&self, expression: Node<'_>) -> bool {
