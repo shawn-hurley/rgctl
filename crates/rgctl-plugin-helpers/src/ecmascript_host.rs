@@ -1,6 +1,6 @@
 //! Source-proven module loading and CommonJS export bindings.
 use super::ecmascript::{
-    ecmascript_function_symbol_name, module_binding_symbol, module_string_value,
+    ecmascript_function_symbol_name, identifier_name, module_binding_symbol, module_string_value,
 };
 use rgctl_plugin_api::{BindingVisibility, LexicalCallTargets, Symbol};
 use std::{
@@ -416,23 +416,32 @@ pub fn extract(root: Node<'_>, source: &[u8], file: &str, language: &str) -> Vec
                 }
             } else if unparen(value).kind() == "object" {
                 namespace = Some(key);
+                let value = unparen(value);
                 let mut cursor = value.walk();
                 for pair in value.named_children(&mut cursor) {
-                    if pair.kind() != "pair" {
-                        continue;
-                    }
-                    if let (Some(key), Some(value)) = (
-                        pair.child_by_field_name("key"),
-                        pair.child_by_field_name("value"),
-                    ) && key.kind() == "property_identifier"
-                        && let (Some(member), Some(target)) =
-                            (text(key, source), target_name(value, source))
-                    {
+                    let entry = match pair.kind() {
+                        "pair" => pair
+                            .child_by_field_name("key")
+                            .filter(|key| key.kind() == "property_identifier")
+                            .zip(pair.child_by_field_name("value"))
+                            .and_then(|(key, value)| {
+                                Some((
+                                    key,
+                                    std::borrow::Cow::Borrowed(text(key, source)?),
+                                    target_name(value, source)?,
+                                ))
+                            }),
+                        "shorthand_property_identifier" => text(pair, source)
+                            .and_then(identifier_name)
+                            .map(|name| (pair, name.clone(), name.into_owned())),
+                        _ => None,
+                    };
+                    if let Some((key, member, target)) = entry {
                         symbols.push(module_binding_symbol(
                             key,
                             file,
                             language,
-                            member,
+                            &member,
                             None,
                             Some(&target),
                             true,

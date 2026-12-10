@@ -712,6 +712,23 @@ fn ecmascript_class_facet(
     symbol
 }
 
+/// Whether a finalized ECMAScript identity denotes an object-property body,
+/// rather than a bare lexical binding. The producer below assigns this facet.
+#[must_use]
+pub fn ecmascript_object_body_identity(identity: &str) -> bool {
+    let Some((owner, facet)) = identity.rsplit_once('/') else {
+        return false;
+    };
+    let Some(ordinal) = facet.strip_prefix("object-body:") else {
+        return false;
+    };
+    (owner == "module" || owner.starts_with("module/"))
+        && !ordinal.is_empty()
+        && (ordinal == "0" || !ordinal.starts_with('0'))
+        && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+        && ordinal.parse::<usize>().is_ok()
+}
+
 fn ecmascript_object_body(mut symbol: Symbol, node: Node<'_>, policy: Policy) -> Symbol {
     if matches!(policy, Policy::Javascript | Policy::Typescript)
         && has_body(node)

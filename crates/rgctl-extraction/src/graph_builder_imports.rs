@@ -211,6 +211,15 @@ impl GraphBuilder {
                 .push(node.id);
         }
         let names = self.import_callable_names.entry(file).or_default();
+        // ECMAScript member roles are already established by the producer.
+        // Their qualified names are useful import targets, but the final member
+        // token is not a bare lexical binding in the declaring file.
+        let ecmascript_member = matches!(symbol.language_str(), Some("javascript" | "typescript"))
+            && (symbol.symbol_type == SymbolType::Method
+                || symbol.symbol_type == SymbolType::Function && node.name.contains('.')
+                || symbol.identity_discriminator_str().is_some_and(
+                    rgctl_plugin_helpers::callable_identity::ecmascript_object_body_identity,
+                ));
         let mut seen = FxHashSet::default();
         for name in std::iter::once(node.name).chain(node.qualified_name) {
             let mut offsets = vec![0];
@@ -224,7 +233,10 @@ impl GraphBuilder {
             }
             for offset in offsets {
                 let suffix = &name[offset..];
-                if suffix.is_empty() || !seen.insert(suffix) {
+                if suffix.is_empty()
+                    || ecmascript_member && !suffix.contains(['.', '\\', ':'])
+                    || !seen.insert(suffix)
+                {
                     continue;
                 }
                 names.entry(suffix.into()).or_default().push(node.id);
@@ -651,16 +663,44 @@ impl GraphBuilder {
                         .import_file_modules
                         .get(&file)
                         .map(|module| format!("{module}.{imported}"));
-                    let ids = canonical
+                    let canonical_ids = canonical
                         .as_deref()
                         .and_then(|name| self.symbols_by_qualified.get(name))
-                        .map(SmallVec::as_slice)
-                        .or_else(|| {
-                            self.import_callable_names
-                                .get(&file)
-                                .and_then(|names| names.get(&imported))
-                                .map(Vec::as_slice)
-                        })?;
+                        .map(SmallVec::as_slice);
+                    let named_ids = self
+                        .import_callable_names
+                        .get(&file)
+                        .and_then(|names| names.get(&imported))
+                        .map(Vec::as_slice);
+                    let ids = canonical_ids.or(named_ids)?;
+                    // Local export facts carry a spelling, not the destination's
+                    // lexical identity. Superseded/lexical filtering must not make
+                    // two source bodies look like one proven export destination.
+                    let mut implementation = None;
+                    for &id in canonical_ids
+                        .into_iter()
+                        .flatten()
+                        .chain(named_ids.into_iter().flatten())
+                    {
+                        if self.symbol_files.get(&id) == Some(&file)
+                            && matches!(
+                                self.node_types.get(&id),
+                                Some(NodeType::Function | NodeType::Class)
+                            )
+                            && !self.declaration_ids.contains(&id)
+                            && !self.member_method_ids.contains(&id)
+                            && !self.callable_identities.get(&id).is_some_and(|identity| {
+                                rgctl_plugin_helpers::callable_identity::ecmascript_object_body_identity(identity)
+                            })
+                            && !self.import_binding_nodes.contains(&id)
+                            && !self.external_stub_ids.contains(&id)
+                        {
+                            if implementation.is_some_and(|previous| previous != id) {
+                                return None;
+                            }
+                            implementation = Some(id);
+                        }
+                    }
                     return self.unique_import_target(
                         ids,
                         ImportTargetQuery {

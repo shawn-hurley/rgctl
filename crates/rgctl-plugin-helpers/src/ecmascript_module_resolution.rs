@@ -72,9 +72,15 @@ impl<'de> Deserialize<'de> for Json {
                 Ok(Json::Array(items))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-                let mut items = Vec::new();
-                while let Some(pair) = map.next_entry()? {
-                    items.push(pair);
+                let mut items: Vec<(String, Json)> = Vec::new();
+                let mut positions: HashMap<String, usize> = HashMap::new();
+                while let Some((key, value)) = map.next_entry::<String, Json>()? {
+                    if let Some(&position) = positions.get(&key) {
+                        items[position].1 = value;
+                    } else {
+                        positions.insert(key.clone(), items.len());
+                        items.push((key, value));
+                    }
                 }
                 Ok(Json::Object(items))
             }
@@ -295,28 +301,36 @@ impl EcmaModuleResolver {
                 let options = config.get("compilerOptions")?;
                 let base = dir.join(options.get("baseUrl").and_then(Json::string).unwrap_or("."));
                 if let Some(Json::Object(paths)) = options.get("paths") {
-                    for (pattern, target) in paths {
-                        let capture = if let Some((prefix, suffix)) = pattern.split_once('*') {
-                            let Some(capture) = module
-                                .strip_prefix(prefix)
-                                .and_then(|rest| rest.strip_suffix(suffix))
-                            else {
-                                continue;
-                            };
-                            capture
-                        } else if pattern == module {
-                            ""
-                        } else {
-                            continue;
-                        };
-                        if let Json::Array(targets) = target {
-                            for target in targets {
-                                if let Some(target) = target.string() {
-                                    let path = base.join(target.replace('*', capture));
-                                    if let Some(found) = self.legacy_path(&path, false, true, known)
-                                    {
-                                        return Some(found);
-                                    }
+                    // Select one mapping before probing its ordered alternatives. A
+                    // missing specific target never falls through to a weaker key.
+                    let selected = paths
+                        .iter()
+                        .find(|(pattern, _)| pattern == module)
+                        .map(|(_, target)| (target, ""))
+                        .or_else(|| {
+                            let mut best = None;
+                            for (pattern, target) in paths {
+                                let Some((prefix, suffix)) = pattern.split_once('*') else {
+                                    continue;
+                                };
+                                let Some(capture) = module
+                                    .strip_prefix(prefix)
+                                    .and_then(|rest| rest.strip_suffix(suffix))
+                                else {
+                                    continue;
+                                };
+                                if best.is_none_or(|(length, _, _)| prefix.len() > length) {
+                                    best = Some((prefix.len(), target, capture));
+                                }
+                            }
+                            best.map(|(_, target, capture)| (target, capture))
+                        });
+                    if let Some((Json::Array(targets), capture)) = selected {
+                        for target in targets {
+                            if let Some(target) = target.string() {
+                                let path = base.join(target.replace('*', capture));
+                                if let Some(found) = self.legacy_path(&path, false, true, known) {
+                                    return Some(found);
                                 }
                             }
                         }
