@@ -294,6 +294,27 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                         self.facts
                             .builtin_callback_targets(target, call, receiver, class)
                             .into_iter()
+                            .chain(
+                                self.facts
+                                    .scalar_coercion_targets(target, call, 1, |operand| {
+                                        self.receivers.instance_class(operand, &self.facts).map(
+                                            |class| {
+                                                (class, self.receivers.instance_field_masks(class))
+                                            },
+                                        )
+                                    }),
+                            )
+                            .chain(self.facts.array_element_string_targets(
+                                target,
+                                call,
+                                Some(receiver),
+                                1,
+                                |operand| {
+                                    self.receivers.instance_class(operand, &self.facts).map(
+                                        |class| (class, self.receivers.instance_field_masks(class)),
+                                    )
+                                },
+                            ))
                             .chain(self.facts.numeric_coercion_targets(
                                 target,
                                 call,
@@ -434,6 +455,14 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                 .chain(
                     self.facts
                         .receiver_string_targets(api, call, None, |operand| {
+                            self.receivers
+                                .instance_class(operand, &self.facts)
+                                .map(|class| (class, self.receivers.instance_field_masks(class)))
+                        }),
+                )
+                .chain(
+                    self.facts
+                        .array_element_string_targets(api, call, None, 0, |operand| {
                             self.receivers
                                 .instance_class(operand, &self.facts)
                                 .map(|class| (class, self.receivers.instance_field_masks(class)))

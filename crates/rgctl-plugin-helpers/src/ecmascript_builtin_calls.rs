@@ -4095,6 +4095,18 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         masks: Option<&HashMap<String, FieldMask>>,
         targets: &mut Vec<Node<'a>>,
     ) -> (Value, bool) {
+        self.source_property_get_at(receiver, key, (at, None), class, masks, targets)
+    }
+    fn source_property_get_at(
+        &self,
+        receiver: Value,
+        key: &Key<'a>,
+        site: (usize, Option<usize>),
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+        targets: &mut Vec<Node<'a>>,
+    ) -> (Value, bool) {
+        let (at, _) = site;
         let Some(index) = self.index.as_ref() else {
             return (Value::UNKNOWN, false);
         };
@@ -4103,7 +4115,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         }
         if let PropertyLookup::Known(Descriptor::Accessor {
             get: Some(getter), ..
-        }) = index.source_property_descriptor(receiver, key, at, class, masks)
+        }) = index.source_property_descriptor_at(receiver, key, site, class, masks)
             && matches!(
                 self.callable_value(index.values[getter], 0),
                 CallableProof::Source { is_class: true, .. }
@@ -4111,7 +4123,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         {
             return (Value::UNKNOWN, true);
         }
-        index.ordinary_source_property_get(receiver, key, at, class, masks, targets)
+        index.ordinary_source_property_get_at(receiver, key, site, class, masks, targets)
     }
     fn proxy_property_get(
         &self,
@@ -5382,11 +5394,30 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                 .map(|key| self.primitive_targets(index.value(key), id, true, class))
                 .unwrap_or_default();
         }
-        let Some(arguments) = index.arguments.get(&id) else {
+        self.scalar_coercion_targets(api, call, 0, |_| class)
+    }
+    /// The existing first-argument scalar conversion policy, also used at a
+    /// proved Function.call adapter's actual argument offset.
+    pub(crate) fn scalar_coercion_targets<'m>(
+        &self,
+        api: StandardCallable,
+        call: Node<'a>,
+        offset: usize,
+        mut class_for: impl FnMut(
+            Node<'a>,
+        ) -> Option<(Node<'a>, Option<&'m HashMap<String, FieldMask>>)>,
+    ) -> Vec<Node<'a>> {
+        let Some(index) = self.index.as_ref() else {
             return Vec::new();
         };
+        let Some(id) = index.node_id(call) else {
+            return Vec::new();
+        };
+        let arguments = index.arguments.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        let arguments = arguments.get(offset..).unwrap_or(&[]);
         let string_hint = match api.qualified_name() {
             "parseInt" | "parseFloat" | "encodeURI" | "Error" | "String" => true,
+            "escape" if call.kind() != "new_expression" => true,
             "isFinite" | "Number" | "Math.abs" => false,
             "Date" if call.kind() == "new_expression" && arguments.len() == 1 => false,
             _ => return Vec::new(),
@@ -5394,6 +5425,10 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         let Some(&argument) = arguments.first() else {
             return Vec::new();
         };
+        if index.nodes[argument].node.kind() == "spread_element" {
+            return Vec::new();
+        }
+        let class = class_for(index.nodes[argument].node);
         let receiver = index.values[argument];
         // Date's single-argument constructor copies a Date internal slot before
         // considering ToPrimitive, even when its public hooks are replaced.
@@ -5554,27 +5589,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         if count == 0 {
             return targets;
         }
-        let mut positions = Vec::new();
-        let mut current = raw;
-        let mut visited = HashSet::new();
-        for _ in 0..32 {
-            if let Some(root) = current.root {
-                if !visited.insert(root) {
-                    break;
-                }
-                if let Some(keys) = index.indexed_keys.get(&root) {
-                    positions.extend(
-                        keys.iter()
-                            .filter(|(position, _)| *position < count)
-                            .map(|(position, _)| *position),
-                    );
-                }
-            }
-            current = index.get_prototype(current);
-            if matches!(current.kind, Kind::Unknown | Kind::Null | Kind::Undefined) {
-                break;
-            }
-        }
+        let mut positions = index.finite_index_candidates(raw, count, None);
         // Only actual substitutions can expose source conversion hooks. Their
         // preceding raw read still happens even if its key has no source slot.
         positions.extend(
@@ -5668,7 +5683,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
             Node<'a>,
         ) -> Option<(Node<'a>, Option<&'m HashMap<String, FieldMask>>)>,
     ) -> Vec<Node<'a>> {
-        let Some(mut policy) = receiver_string_api(api) else {
+        let Some(policy) = receiver_string_api(api) else {
             return Vec::new();
         };
         if call.kind() == "new_expression" {
@@ -5695,13 +5710,26 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         let class_id = class.and_then(|(class, _)| index.node_id(class));
         let masks = class.and_then(|(_, masks)| masks);
         let mut targets = Vec::new();
-        // Repeated immutable protocol states add no new source endpoints.
-        // Retain their getter/call prefix without recursing or running a loop.
+        self.receiver_string_result(policy, receiver, at, class_id, masks, &mut targets);
+        targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
+        targets.dedup_by_key(|node| node.id());
+        targets
+    }
+    fn receiver_string_result(
+        &self,
+        mut policy: ReceiverStringApi,
+        receiver: Value,
+        at: usize,
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+        targets: &mut Vec<Node<'a>>,
+    ) -> (Value, bool) {
         let mut visited = 0u8;
+        let mut unknown_call_path = false;
         loop {
             let bit = 1u8 << policy as u8;
             if visited & bit != 0 {
-                break;
+                return (Value::UNKNOWN, false);
             }
             visited |= bit;
             match policy {
@@ -5709,63 +5737,222 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                     let Some(tag) =
                         StandardCallable::from_qualified_name("Object.prototype.toString")
                     else {
-                        break;
+                        return (Value::UNKNOWN, false);
                     };
-                    self.coercion_intrinsic_return(
-                        tag,
-                        receiver,
-                        at,
-                        class_id,
-                        masks,
-                        &mut targets,
+                    let outcome =
+                        self.coercion_intrinsic_return(tag, receiver, at, class, masks, targets);
+                    return (
+                        Value::UNKNOWN,
+                        outcome == CoercionReturn::Abrupt && !unknown_call_path,
                     );
-                    break;
                 }
                 ReceiverStringApi::ObjectLocale | ReceiverStringApi::ArrayString => {
                     if receiver.kind.is_nullish() {
-                        break;
+                        return (Value::UNKNOWN, !unknown_call_path);
                     }
                     let array = matches!(policy, ReceiverStringApi::ArrayString);
                     let key = Key::Name(Cow::Borrowed(if array { "join" } else { "toString" }));
                     let (method, abrupt) =
-                        self.source_property_get(receiver, &key, at, class_id, masks, &mut targets);
+                        self.source_property_get(receiver, &key, at, class, masks, targets);
                     if abrupt {
-                        break;
+                        return (Value::UNKNOWN, !unknown_call_path);
                     }
                     match self.callable_value(method, 0) {
                         CallableProof::Intrinsic(target) => {
                             let Some(next) = receiver_string_api(target) else {
-                                break;
+                                return (Value::UNKNOWN, false);
                             };
                             policy = next;
                         }
                         CallableProof::Source { is_class: true, .. } => {
-                            // A class has [[Call]], but invoking it throws; it
-                            // must not select Array.toString's noncallable fallback.
-                            break;
+                            return (Value::UNKNOWN, !unknown_call_path);
                         }
                         CallableProof::NonCallable => {
                             if !array {
-                                break;
+                                return (Value::UNKNOWN, !unknown_call_path);
                             }
-                            // Array.toString uses IsCallable, not GetMethod:
-                            // a missing/noncallable join selects the tag fallback.
                             policy = ReceiverStringApi::ObjectTag;
                         }
                         CallableProof::Unknown => {
                             if !array {
-                                break;
+                                return (Value::UNKNOWN, false);
                             }
-                            // Unknown join may be noncallable; only that possible
-                            // fallback contributes a known tag getter endpoint.
+                            unknown_call_path = true;
                             policy = ReceiverStringApi::ObjectTag;
                         }
                         CallableProof::Source { .. } => {
-                            self.source_method_result(method, at, &mut targets);
-                            break;
+                            return self.source_method_result(method, at, targets);
                         }
                     }
                 }
+            }
+        }
+    }
+    /// Ordered source hooks over finite indexed source candidates, never a
+    /// runtime-length traversal or a concatenated/result value model.
+    pub(crate) fn array_element_string_targets<'m>(
+        &self,
+        api: StandardCallable,
+        call: Node<'a>,
+        adapted_receiver: Option<Node<'a>>,
+        offset: usize,
+        mut class_for: impl FnMut(
+            Node<'a>,
+        ) -> Option<(Node<'a>, Option<&'m HashMap<String, FieldMask>>)>,
+    ) -> Vec<Node<'a>> {
+        let locale = match api.qualified_name() {
+            "Array.prototype.join" => false,
+            "Array.prototype.toLocaleString" => true,
+            _ => return Vec::new(),
+        };
+        if call.kind() == "new_expression" {
+            return Vec::new();
+        }
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        let Some(at) = index.node_id(call) else {
+            return Vec::new();
+        };
+        let receiver_node = adapted_receiver.or_else(|| {
+            call.child_by_field_name("function")
+                .map(crate::ecmascript_receivers::unparen)
+                .and_then(|callee| callee.child_by_field_name("object"))
+        });
+        let receiver = receiver_node
+            .map(|node| index.value(node))
+            .unwrap_or(Value {
+                kind: Kind::Undefined,
+                root: None,
+            });
+        if receiver.kind.is_nullish() {
+            return Vec::new();
+        }
+        let mut context = |value: Value| match value.root {
+            Some(Root::Node(id)) => class_for(index.nodes[id].node),
+            _ => None,
+        };
+        let class = context(receiver);
+        let class_id = class.and_then(|(class, _)| index.node_id(class));
+        let masks = class.and_then(|(_, masks)| masks);
+        let mut targets = Vec::new();
+        let (length, abrupt) = self.source_property_get_at(
+            receiver,
+            &Key::Name(Cow::Borrowed("length")),
+            (at, Some(at)),
+            class_id,
+            masks,
+            &mut targets,
+        );
+        if abrupt {
+            return targets;
+        }
+        let (effects, outcome) = self.primitive_effects(length, at, false, context(length));
+        targets.extend(effects);
+        if index.numeric_conversion_abrupt(outcome, NumericConversion::Number) {
+            return targets;
+        }
+        let count = match outcome {
+            CoercionReturn::Primitive(Some(value)) => index.raw_length(value),
+            _ => index.raw_length(length),
+        };
+        if !locale {
+            let arguments = index.arguments.get(&at).map(Vec::as_slice).unwrap_or(&[]);
+            let arguments = arguments.get(offset..).unwrap_or(&[]);
+            if let Some(&argument) = arguments
+                .first()
+                .filter(|&&id| index.nodes[id].node.kind() != "spread_element")
+            {
+                let separator = index.values[argument];
+                if separator.kind != Kind::Undefined {
+                    let (effects, outcome) =
+                        self.primitive_effects(separator, at, true, context(separator));
+                    targets.extend(effects);
+                    if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
+                        return targets;
+                    }
+                }
+            }
+        }
+        let Some(count) = count else {
+            return targets;
+        };
+        let mut positions = index.finite_index_candidates(receiver, count, class_id);
+        positions.sort_unstable();
+        positions.dedup();
+        for position in positions {
+            let (element, abrupt) = self.source_property_get_at(
+                receiver,
+                &Key::Name(Cow::Owned(position.to_string())),
+                (at, Some(at)),
+                class_id,
+                masks,
+                &mut targets,
+            );
+            if abrupt {
+                break;
+            }
+            if element.kind.is_nullish() {
+                continue;
+            }
+            let mut converted = element;
+            if locale {
+                let class = context(element);
+                let element_class = class.and_then(|(class, _)| index.node_id(class));
+                let element_masks = class.and_then(|(_, masks)| masks);
+                let (method, abrupt) = self.source_property_get(
+                    element,
+                    &Key::Name(Cow::Borrowed("toLocaleString")),
+                    at,
+                    element_class,
+                    element_masks,
+                    &mut targets,
+                );
+                if abrupt {
+                    break;
+                }
+                let (result, abrupt) =
+                    if let CallableProof::Intrinsic(target) = self.callable_value(method, 0) {
+                        if let Some(policy) = receiver_string_api(target) {
+                            self.receiver_string_result(
+                                policy,
+                                element,
+                                at,
+                                element_class,
+                                element_masks,
+                                &mut targets,
+                            )
+                        } else {
+                            let outcome = self.coercion_intrinsic_return(
+                                target,
+                                element,
+                                at,
+                                element_class,
+                                element_masks,
+                                &mut targets,
+                            );
+                            let result = if target.qualified_name() == "Object.prototype.valueOf"
+                                && index.coercion_value_return(element) == CoercionReturn::Object
+                            {
+                                element
+                            } else {
+                                Value::UNKNOWN
+                            };
+                            (result, outcome == CoercionReturn::Abrupt)
+                        }
+                    } else {
+                        self.source_method_result(method, at, &mut targets)
+                    };
+                if abrupt {
+                    break;
+                }
+                converted = result;
+            }
+            let (effects, outcome) =
+                self.primitive_effects(converted, at, true, context(converted));
+            targets.extend(effects);
+            if matches!(outcome, CoercionReturn::Abrupt | CoercionReturn::Symbol(_)) {
+                break;
             }
         }
         targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
@@ -6529,7 +6716,18 @@ impl<'a, 'v> Index<'a, 'v> {
         class: Option<usize>,
         masks: Option<&HashMap<String, FieldMask>>,
     ) -> PropertyLookup {
-        let mut property = self.property(receiver, key, at, false);
+        self.coercion_property_at(receiver, key, (at, None), class, masks)
+    }
+    fn coercion_property_at(
+        &self,
+        receiver: Value,
+        key: &Key<'a>,
+        site: (usize, Option<usize>),
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+    ) -> PropertyLookup {
+        let (at, except) = site;
+        let mut property = self.property_except(receiver, key, at, false, except);
         if matches!(property, PropertyLookup::Fallback(_))
             && let Some(class) = class
         {
@@ -6559,8 +6757,19 @@ impl<'a, 'v> Index<'a, 'v> {
         class: Option<usize>,
         masks: Option<&HashMap<String, FieldMask>>,
     ) -> PropertyLookup {
-        match self.coercion_property(receiver, key, at, class, masks) {
-            PropertyLookup::Fallback(value) => self.ordinary_descriptor(value, key, at, None),
+        self.source_property_descriptor_at(receiver, key, (at, None), class, masks)
+    }
+    fn source_property_descriptor_at(
+        &self,
+        receiver: Value,
+        key: &Key<'a>,
+        site: (usize, Option<usize>),
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+    ) -> PropertyLookup {
+        let (at, except) = site;
+        match self.coercion_property_at(receiver, key, site, class, masks) {
+            PropertyLookup::Fallback(value) => self.ordinary_descriptor(value, key, at, except),
             property => property,
         }
     }
@@ -6573,7 +6782,19 @@ impl<'a, 'v> Index<'a, 'v> {
         masks: Option<&HashMap<String, FieldMask>>,
         targets: &mut Vec<Node<'a>>,
     ) -> (Value, bool) {
-        let property = self.coercion_property(receiver, key, at, class, masks);
+        self.coercion_get_at(receiver, key, (at, None), class, masks, targets)
+    }
+    fn coercion_get_at(
+        &self,
+        receiver: Value,
+        key: &Key<'a>,
+        site: (usize, Option<usize>),
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+        targets: &mut Vec<Node<'a>>,
+    ) -> (Value, bool) {
+        let (at, _) = site;
+        let property = self.coercion_property_at(receiver, key, site, class, masks);
         match property {
             PropertyLookup::Known(descriptor) => {
                 if let Descriptor::Accessor {
@@ -7768,11 +7989,23 @@ impl<'a> Index<'a, '_> {
         masks: Option<&HashMap<String, FieldMask>>,
         targets: &mut Vec<Node<'a>>,
     ) -> (Value, bool) {
+        self.ordinary_source_property_get_at(receiver, key, (at, None), class, masks, targets)
+    }
+    fn ordinary_source_property_get_at(
+        &self,
+        receiver: Value,
+        key: &Key<'a>,
+        site: (usize, Option<usize>),
+        class: Option<usize>,
+        masks: Option<&HashMap<String, FieldMask>>,
+        targets: &mut Vec<Node<'a>>,
+    ) -> (Value, bool) {
+        let (at, _) = site;
         if let PropertyLookup::Known(Descriptor::Accessor {
             get: Some(getter),
             yield_known: true,
             ..
-        }) = self.source_property_descriptor(receiver, key, at, class, masks)
+        }) = self.source_property_descriptor_at(receiver, key, site, class, masks)
         {
             targets.push(self.nodes[getter].node);
             if matches!(
@@ -7795,10 +8028,46 @@ impl<'a> Index<'a, '_> {
             }
         }
         (
-            self.coercion_get(receiver, key, at, class, masks, targets)
+            self.coercion_get_at(receiver, key, site, class, masks, targets)
                 .0,
             false,
         )
+    }
+    fn finite_index_candidates(&self, value: Value, count: u64, class: Option<usize>) -> Vec<u64> {
+        let mut positions = Vec::new();
+        let mut visited = HashSet::new();
+        let roots = [
+            Some(value),
+            class.map(|class| Value {
+                kind: Kind::Object,
+                root: Some(Root::InstanceFields(class)),
+            }),
+            class.map(|class| Value {
+                kind: Kind::Object,
+                root: Some(Root::FunctionPrototype(class)),
+            }),
+        ];
+        for mut current in roots.into_iter().flatten() {
+            for _ in 0..32 {
+                if let Some(root) = current.root {
+                    if !visited.insert(root) {
+                        break;
+                    }
+                    if let Some(keys) = self.indexed_keys.get(&root) {
+                        positions.extend(
+                            keys.iter()
+                                .filter(|(position, _)| *position < count)
+                                .map(|(position, _)| *position),
+                        );
+                    }
+                }
+                current = self.get_prototype(current);
+                if matches!(current.kind, Kind::Unknown | Kind::Null | Kind::Undefined) {
+                    break;
+                }
+            }
+        }
+        positions
     }
     fn raw_length(&self, value: Value) -> Option<u64> {
         if let Kind::Unsigned(length) = value.kind {
