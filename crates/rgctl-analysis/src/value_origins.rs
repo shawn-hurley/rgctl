@@ -1289,6 +1289,10 @@ enum MemoryMember {
     GeneratorReturn,
     /// Explicit Promise.reject payload; never a source property or element.
     Rejected,
+    /// Qualified collection payload roles, distinct from source properties.
+    MapKey,
+    MapValue,
+    SetValue,
     /// Opaque retention slot; source fields/elements cannot alias this member.
     WeakTarget,
 }
@@ -1539,7 +1543,11 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                                 terminal: access.member == MemoryMember::GeneratorReturn,
                             }
                         }
-                        MemoryMember::WeakTarget | MemoryMember::Rejected => continue,
+                        MemoryMember::WeakTarget
+                        | MemoryMember::Rejected
+                        | MemoryMember::MapKey
+                        | MemoryMember::MapValue
+                        | MemoryMember::SetValue => continue,
                         MemoryMember::Field(_) => OriginTransferCause::Field { object, read },
                         MemoryMember::Element => OriginTransferCause::Element {
                             container: object,
@@ -1603,7 +1611,11 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                                 terminal: access.member == MemoryMember::GeneratorReturn,
                             }
                         }
-                        MemoryMember::WeakTarget | MemoryMember::Rejected => continue,
+                        MemoryMember::WeakTarget
+                        | MemoryMember::Rejected
+                        | MemoryMember::MapKey
+                        | MemoryMember::MapValue
+                        | MemoryMember::SetValue => continue,
                         MemoryMember::Field(_) => OriginTransferCause::Field {
                             object,
                             read: access.value,

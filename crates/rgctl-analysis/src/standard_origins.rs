@@ -183,6 +183,10 @@ enum CallbackActual {
     Value(ValueRef),
     /// ToString can preserve only proven String producer origins.
     StringInput(Option<ValueRef>),
+    /// A role cell on one validated collection origin, not the mixed receiver.
+    CollectionMember(OriginId, MemoryMember),
+    /// Preserve only this accepted owner origin without an adjacency edge.
+    Origin(ValueRef, OriginId),
     Undefined,
     Unknown,
 }
@@ -191,7 +195,10 @@ impl CallbackActual {
         match self {
             Self::Value(value) => BindingSource::Expression(value),
             Self::Undefined => BindingSource::Implicit(ImplicitValue::Undefined),
-            Self::Unknown | Self::StringInput(_) => BindingSource::Implicit(ImplicitValue::Unknown),
+            Self::Unknown
+            | Self::StringInput(_)
+            | Self::CollectionMember(..)
+            | Self::Origin(..) => BindingSource::Implicit(ImplicitValue::Unknown),
         }
     }
 }
@@ -237,8 +244,53 @@ struct RejectionCallback {
     reaction: RejectionReaction,
     reason: CallbackActual,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CollectionKind {
+    Map,
+    Set,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CollectionInput {
+    call: CallRef,
+    object: OriginId,
+    kind: CollectionKind,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CollectionForEach {
+    target: InvocationTarget,
+    receiver: ValueRef,
+    callback: ValueRef,
+    this_arg: Option<ValueRef>,
+    kind: CollectionKind,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CollectionCallback {
+    invocation: CollectionForEach,
+    object: OriginId,
+}
+struct CollectionFormal {
+    target: InvocationTarget,
+    formal: FormalFact,
+}
 #[derive(Default)]
 pub(super) struct StandardState {
+    collection_origins: FxHashSet<(OriginId, CollectionKind)>,
+    collection_inputs: FxHashMap<ValueRef, Vec<CollectionInput>>,
+    collection_input_subscriptions: FxHashSet<(ValueRef, CollectionInput)>,
+    collection_input_bindings: FxHashSet<(CollectionInput, OriginId)>,
+    collection_entries: FxHashMap<ValueRef, Vec<CollectionInput>>,
+    collection_entry_subscriptions: FxHashSet<(ValueRef, CollectionInput)>,
+    collection_entry_bindings: FxHashSet<(CollectionInput, OriginId)>,
+    collection_receivers: FxHashMap<ValueRef, Vec<CollectionForEach>>,
+    collection_invocations: FxHashSet<CollectionForEach>,
+    collection_objects: FxHashMap<OriginId, Vec<CollectionForEach>>,
+    collection_object_bindings: FxHashSet<(OriginId, CollectionForEach)>,
+    collection_callbacks: FxHashMap<ValueRef, Vec<CollectionCallback>>,
+    collection_callback_subscriptions: FxHashSet<CollectionCallback>,
+    collection_callback_bindings: FxHashSet<(CollectionCallback, CallableValue, Option<usize>)>,
+    collection_formals: FxHashMap<(OriginId, MemoryMember), Vec<Arc<CollectionFormal>>>,
+    collection_formal_subscriptions:
+        FxHashSet<(OriginId, MemoryMember, InvocationTarget, ExpressionId)>,
     reject_constructors: FxHashMap<ValueRef, Vec<PromiseRejection>>,
     reject_invocations: FxHashSet<(ValueRef, PromiseRejection)>,
     reject_ready: FxHashSet<PromiseRejection>,
@@ -742,28 +794,46 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         self.standard
             .string_input_bindings
             .insert((transfer, origin));
+        self.summary_origin_actual(
+            transfer.target,
+            transfer.from,
+            transfer.to,
+            origin,
+            TransferKind::ActualToFormal,
+        );
+    }
+    /// A caller-proved origin filter records normal binding evidence without
+    /// creating an edge which could forward a later incompatible origin.
+    fn summary_origin_actual(
+        &mut self,
+        target: InvocationTarget,
+        from: ValueRef,
+        to: ValueRef,
+        origin: OriginId,
+        kind: TransferKind,
+    ) {
         let binding = ValueTransfer {
-            from: BindingSource::Expression(transfer.from),
-            to: transfer.to,
-            kind: TransferKind::ActualToFormal,
+            from: BindingSource::Expression(from),
+            to,
+            kind,
         };
-        if self.observe_summary_transfer(transfer.target, binding) {
+        if self.observe_summary_transfer(target, binding) {
             if self.output.transfers.len() >= self.limits.max_transfers {
                 self.limit();
                 return;
             }
             self.output.transfers.push(OriginTransfer {
-                from: transfer.from,
-                to: transfer.to,
+                from,
+                to,
                 cause: OriginTransferCause::Invocation {
-                    target: transfer.target,
+                    target,
                     kind: binding.kind,
                 },
             });
         }
         // Deliberately no adjacency edge: another origin arriving on the same
-        // actual may be an object whose generated String has different identity.
-        self.fact(transfer.to, origin);
+        // actual may not satisfy the caller's accepted-origin proof.
+        self.fact(to, origin);
     }
     fn standard_supplied_callback(&mut self, target: InvocationTarget) -> bool {
         let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
@@ -997,10 +1067,6 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             if !self.step() {
                 return;
             }
-            let to = ValueRef {
-                function: target.callee,
-                expression: formal.value,
-            };
             let (actual, kind) = match formal.kind {
                 FormalKind::Receiver => (
                     match target.receiver {
@@ -1025,7 +1091,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     };
                     let kind = if matches!(
                         actual,
-                        CallbackActual::Value(_) | CallbackActual::StringInput(_)
+                        CallbackActual::Value(_)
+                            | CallbackActual::StringInput(_)
+                            | CallbackActual::CollectionMember(..)
+                            | CallbackActual::Origin(..)
                     ) {
                         TransferKind::ActualToFormal
                     } else {
@@ -1041,55 +1110,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     continue;
                 }
             };
-            if let CallbackActual::StringInput(input) = actual {
-                if let Some(from) = input {
-                    self.subscribe_string_input(StringInputTransfer { from, to, target });
-                } else {
-                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
-                }
-                // A successful ToString produces a defined String, even when
-                // its identity has no supported source producer. No default.
-                continue;
-            }
-            let default_possible = match actual {
-                CallbackActual::Undefined | CallbackActual::Unknown => true,
-                CallbackActual::StringInput(_) => false,
-                CallbackActual::Value(value) => {
-                    self.icfg.get_cfg(value.function).is_none_or(|cfg| {
-                        !crate::call_bindings::definitely_defined(
-                            &cfg.operands,
-                            value.expression,
-                            0,
-                        )
-                    })
-                }
-            };
-            if !(actual == CallbackActual::Undefined && formal.default_value.is_some()) {
-                self.summary_transfer(
-                    target,
-                    ValueTransfer {
-                        from: actual.source(),
-                        to,
-                        kind,
-                    },
-                );
-            }
-            if default_possible && let Some(expression) = formal.default_value {
-                self.summary_transfer(
-                    target,
-                    ValueTransfer {
-                        from: BindingSource::Expression(ValueRef {
-                            function: target.callee,
-                            expression,
-                        }),
-                        to,
-                        kind: TransferKind::DefaultToFormal {
-                            evaluation: DefaultEvaluation::Invocation,
-                            conditional: actual != CallbackActual::Undefined,
-                        },
-                    },
-                );
-            }
+            self.bind_summary_actual(target, &formal, actual, kind);
         }
         let Some(result) = result else {
             return;
@@ -1115,12 +1136,135 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             );
         }
     }
+    fn bind_summary_actual(
+        &mut self,
+        target: InvocationTarget,
+        formal: &FormalFact,
+        actual: CallbackActual,
+        kind: TransferKind,
+    ) {
+        let to = ValueRef {
+            function: target.callee,
+            expression: formal.value,
+        };
+        if let CallbackActual::CollectionMember(object, member) = actual {
+            let key = (object, member, target, formal.value);
+            if self.standard.collection_formal_subscriptions.contains(&key) {
+                return;
+            }
+            if self.standard.collection_formal_subscriptions.len() >= self.limits.max_transfers {
+                self.limit();
+                return;
+            }
+            self.standard.collection_formal_subscriptions.insert(key);
+            let binding = Arc::new(CollectionFormal {
+                target,
+                formal: formal.clone(),
+            });
+            self.standard
+                .collection_formals
+                .entry((object, member))
+                .or_default()
+                .push(binding.clone());
+            let mut stores: Vec<_> = self
+                .field_stores
+                .get(&(object, member))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            stores.sort_by_key(|value| (value.function, value.expression.0));
+            for value in stores {
+                if !self.step() {
+                    return;
+                }
+                self.bind_summary_actual(
+                    target,
+                    &binding.formal,
+                    CallbackActual::Value(value),
+                    kind,
+                );
+            }
+            return;
+        }
+        if let CallbackActual::Origin(from, origin) = actual {
+            self.summary_origin_actual(target, from, to, origin, kind);
+            return;
+        }
+        if let CallbackActual::StringInput(input) = actual {
+            if let Some(from) = input {
+                self.subscribe_string_input(StringInputTransfer { from, to, target });
+            } else {
+                self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            }
+            // A successful ToString produces a defined String, even when
+            // its identity has no supported source producer. No default.
+            return;
+        }
+        let default_possible = match actual {
+            CallbackActual::Undefined | CallbackActual::Unknown => true,
+            CallbackActual::StringInput(_)
+            | CallbackActual::CollectionMember(..)
+            | CallbackActual::Origin(..) => false,
+            CallbackActual::Value(value) => self.icfg.get_cfg(value.function).is_none_or(|cfg| {
+                !crate::call_bindings::definitely_defined(&cfg.operands, value.expression, 0)
+            }),
+        };
+        if !(actual == CallbackActual::Undefined && formal.default_value.is_some()) {
+            self.summary_transfer(
+                target,
+                ValueTransfer {
+                    from: actual.source(),
+                    to,
+                    kind,
+                },
+            );
+        }
+        if default_possible && let Some(expression) = formal.default_value {
+            self.summary_transfer(
+                target,
+                ValueTransfer {
+                    from: BindingSource::Expression(ValueRef {
+                        function: target.callee,
+                        expression,
+                    }),
+                    to,
+                    kind: TransferKind::DefaultToFormal {
+                        evaluation: DefaultEvaluation::Invocation,
+                        conditional: actual != CallbackActual::Undefined,
+                    },
+                },
+            );
+        }
+    }
     pub(super) fn standard_library_call(&mut self, target: InvocationTarget) -> bool {
+        static COLLECTIONS: OnceLock<[(Option<StandardCallable>, CollectionKind, bool); 4]> =
+            OnceLock::new();
         static ERROR: OnceLock<StandardCallable> = OnceLock::new();
         static AGGREGATE: OnceLock<StandardCallable> = OnceLock::new();
         let Some(api) = self.icfg.call_graph().standard_callable(target.callee) else {
             return false;
         };
+        let collections = COLLECTIONS.get_or_init(|| {
+            [
+                ("Map", CollectionKind::Map, true),
+                ("Set", CollectionKind::Set, true),
+                ("Map.prototype.forEach", CollectionKind::Map, false),
+                ("Set.prototype.forEach", CollectionKind::Set, false),
+            ]
+            .map(|(name, kind, construction)| {
+                (
+                    StandardCallable::from_qualified_name(name),
+                    kind,
+                    construction,
+                )
+            })
+        });
+        if let Some(&(_, kind, construction)) =
+            collections.iter().find(|(id, _, _)| *id == Some(api))
+        {
+            return self.standard_collection_call(target, kind, construction);
+        }
         if api
             == *ERROR.get_or_init(|| {
                 StandardCallable::from_qualified_name("Error")
@@ -1244,6 +1388,418 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             }));
         }
         self.standard_array_policy(target, result_kind, result, receiver, &args)
+    }
+    fn standard_collection_call(
+        &mut self,
+        target: InvocationTarget,
+        kind: CollectionKind,
+        construction: bool,
+    ) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            return true;
+        };
+        if !matches!(
+            cfg.operands.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+            return true;
+        }
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let (constructed, receiver, arguments, unknown_tail) =
+            if let Some(actuals) = self.invocation.actuals.get(&target) {
+                (
+                    actuals.constructed,
+                    actuals.receiver,
+                    actuals
+                        .arguments
+                        .iter()
+                        .map(|&(value, _)| value)
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+            } else {
+                let raw = call.arguments.slice(&cfg.operands.arguments).unwrap_or(&[]);
+                let known = raw
+                    .iter()
+                    .take_while(|argument| argument.kind == ArgumentKind::Positional)
+                    .count();
+                (
+                    call.kind == InvocationKind::Construction,
+                    call.receiver.map(|expression| ValueRef {
+                        function: target.call.caller,
+                        expression,
+                    }),
+                    raw[..known]
+                        .iter()
+                        .map(|argument| ValueRef {
+                            function: target.call.caller,
+                            expression: argument.value,
+                        })
+                        .collect(),
+                    known != raw.len(),
+                )
+            };
+        // Canonical constructor/receiver identity does not prove untouched
+        // iteration, default adder execution, mutation, or normal completion.
+        // These summaries retain qualified possible payload/argument paths only.
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        if constructed != construction {
+            return true;
+        }
+        if construction {
+            let seed = OriginSeed {
+                value: result,
+                type_id: None,
+            };
+            self.seed(seed);
+            let Some(&object) = self.seed_ids.get(&seed) else {
+                return true;
+            };
+            let key = (object, kind);
+            if !self.standard.collection_origins.contains(&key) {
+                if self.standard.collection_origins.len() >= self.limits.max_facts {
+                    self.limit();
+                    return true;
+                }
+                self.standard.collection_origins.insert(key);
+                // A preexisting result seed may have reached a receiver before
+                // this actual canonical construction established its brand.
+                for invocation in self
+                    .standard
+                    .collection_objects
+                    .get(&object)
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    if !self.step() {
+                        return true;
+                    }
+                    if invocation.kind == kind {
+                        self.subscribe_collection_callback(CollectionCallback {
+                            invocation,
+                            object,
+                        });
+                    }
+                }
+            }
+            if let Some(&input) = arguments.first() {
+                self.subscribe_collection_input(
+                    input,
+                    CollectionInput {
+                        call: target.call,
+                        object,
+                        kind,
+                    },
+                    false,
+                );
+            }
+        } else {
+            let (Some(receiver), Some(&callback)) = (receiver, arguments.first()) else {
+                return true;
+            };
+            // A spread at thisArg does not establish implicit Undefined. Keep
+            // that unsupported binding unknown instead of guessing a receiver.
+            if arguments.len() < 2 && unknown_tail {
+                return true;
+            }
+            let invocation = CollectionForEach {
+                target,
+                receiver,
+                callback,
+                this_arg: arguments.get(1).copied(),
+                kind,
+            };
+            if self.standard.collection_invocations.contains(&invocation) {
+                return true;
+            }
+            if self.standard.collection_invocations.len() >= self.limits.max_targets {
+                self.limit();
+                return true;
+            }
+            self.standard.collection_invocations.insert(invocation);
+            self.standard
+                .collection_receivers
+                .entry(receiver)
+                .or_default()
+                .push(invocation);
+            let mut origins: Vec<_> = self
+                .facts
+                .get(&receiver)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            origins.sort_by_key(|origin| origin.0);
+            for origin in origins {
+                if !self.step() {
+                    break;
+                }
+                self.collection_receiver_origin(invocation, origin);
+            }
+        }
+        true
+    }
+    fn subscribe_collection_input(&mut self, value: ValueRef, input: CollectionInput, entry: bool) {
+        let subscriptions = if entry {
+            &mut self.standard.collection_entry_subscriptions
+        } else {
+            &mut self.standard.collection_input_subscriptions
+        };
+        if subscriptions.contains(&(value, input)) {
+            return;
+        }
+        if subscriptions.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        subscriptions.insert((value, input));
+        if entry {
+            self.standard
+                .collection_entries
+                .entry(value)
+                .or_default()
+                .push(input);
+        } else {
+            self.standard
+                .collection_inputs
+                .entry(value)
+                .or_default()
+                .push(input);
+        }
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&value)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                return;
+            }
+            if entry {
+                self.collection_entry_origin(input, origin);
+            } else {
+                self.collection_input_origin(input, origin);
+            }
+        }
+    }
+    fn collection_input_origin(&mut self, input: CollectionInput, origin: OriginId) {
+        if self
+            .standard
+            .collection_input_bindings
+            .contains(&(input, origin))
+        {
+            return;
+        }
+        if self.standard.collection_input_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .collection_input_bindings
+            .insert((input, origin));
+        let Some(producer) = self.ordinary_origin_value(origin) else {
+            return;
+        };
+        let Some(values) = self.array_actuals(producer) else {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(input.call));
+            return;
+        };
+        // Native literal operands are a qualified may-value recipe, not proof
+        // that a custom iterator or replaced Map.set/Set.add stored these values.
+        for value in values {
+            if !self.step() {
+                return;
+            }
+            match input.kind {
+                CollectionKind::Map => self.subscribe_collection_input(value, input, true),
+                CollectionKind::Set => self.bind_field(
+                    FieldAccess {
+                        member: MemoryMember::SetValue,
+                        value,
+                        store: true,
+                    },
+                    input.object,
+                ),
+            }
+        }
+    }
+    fn collection_entry_origin(&mut self, input: CollectionInput, origin: OriginId) {
+        if self
+            .standard
+            .collection_entry_bindings
+            .contains(&(input, origin))
+        {
+            return;
+        }
+        if self.standard.collection_entry_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard
+            .collection_entry_bindings
+            .insert((input, origin));
+        let Some(producer) = self.ordinary_origin_value(origin) else {
+            return;
+        };
+        let Some(pair) = self.array_actuals(producer) else {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(input.call));
+            return;
+        };
+        let (Some(&key), Some(&value)) = (pair.first(), pair.get(1)) else {
+            // Missing/generated entry values have no source expression to
+            // invent. This initial recipe leaves their argument roles unknown.
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(input.call));
+            return;
+        };
+        self.bind_field(
+            FieldAccess {
+                member: MemoryMember::MapKey,
+                value: key,
+                store: true,
+            },
+            input.object,
+        );
+        self.bind_field(
+            FieldAccess {
+                member: MemoryMember::MapValue,
+                value,
+                store: true,
+            },
+            input.object,
+        );
+    }
+    fn collection_receiver_origin(&mut self, invocation: CollectionForEach, object: OriginId) {
+        let key = (object, invocation);
+        if self.standard.collection_object_bindings.contains(&key) {
+            return;
+        }
+        if self.standard.collection_object_bindings.len() >= self.limits.max_transfers {
+            self.limit();
+            return;
+        }
+        self.standard.collection_object_bindings.insert(key);
+        self.standard
+            .collection_objects
+            .entry(object)
+            .or_default()
+            .push(invocation);
+        if self
+            .standard
+            .collection_origins
+            .contains(&(object, invocation.kind))
+        {
+            self.subscribe_collection_callback(CollectionCallback { invocation, object });
+        }
+    }
+    fn subscribe_collection_callback(&mut self, binding: CollectionCallback) {
+        if self
+            .standard
+            .collection_callback_subscriptions
+            .contains(&binding)
+        {
+            return;
+        }
+        if self.standard.collection_callback_subscriptions.len() >= self.limits.max_targets {
+            self.limit();
+            return;
+        }
+        self.standard
+            .collection_callback_subscriptions
+            .insert(binding);
+        let callback = binding.invocation.callback;
+        self.standard
+            .collection_callbacks
+            .entry(callback)
+            .or_default()
+            .push(binding);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&callback)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                return;
+            }
+            self.queue.push_back((callback, origin));
+        }
+    }
+    fn collection_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        for callback in self
+            .standard
+            .collection_callbacks
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            let invocation = callback.invocation;
+            let variants = match self.callback_bound_arguments(binding) {
+                invocation_origins::CallbackBoundArguments::Unbound => {
+                    vec![(None, invocation.this_arg, Vec::new())]
+                }
+                invocation_origins::CallbackBoundArguments::Known(variants) => variants
+                    .into_iter()
+                    .map(|(index, bound)| (Some(index), bound.receiver, bound.prefix))
+                    .collect(),
+                invocation_origins::CallbackBoundArguments::Unknown => {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        invocation.target.call,
+                    ));
+                    continue;
+                }
+            };
+            for (variant, receiver, prefix) in variants {
+                if !self.step() {
+                    return;
+                }
+                let key = (callback, binding, variant);
+                if self.standard.collection_callback_bindings.contains(&key) {
+                    continue;
+                }
+                if self.standard.collection_callback_bindings.len() >= self.limits.max_targets {
+                    self.limit();
+                    return;
+                }
+                self.standard.collection_callback_bindings.insert(key);
+                let (value, second) = match invocation.kind {
+                    CollectionKind::Map => (MemoryMember::MapValue, MemoryMember::MapKey),
+                    CollectionKind::Set => (MemoryMember::SetValue, MemoryMember::SetValue),
+                };
+                self.bind_summary_callback(
+                    InvocationTarget {
+                        call: invocation.target.call,
+                        callee: binding.callee,
+                        receiver: receiver
+                            .map(ReceiverSupply::BoundValue)
+                            .unwrap_or(ReceiverSupply::None),
+                    },
+                    &prefix,
+                    &[
+                        CallbackActual::CollectionMember(callback.object, value),
+                        CallbackActual::CollectionMember(callback.object, second),
+                        CallbackActual::Origin(invocation.receiver, callback.object),
+                    ],
+                    false,
+                    None,
+                );
+            }
+        }
     }
     /// Retain only explicit rejection and the supplied rejection reaction.
     /// Fulfillment, propagation through absent handlers and species/completion
@@ -2665,6 +3221,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
     }
     pub(super) fn standard_callback_value(&mut self, value: ValueRef, binding: CallableValue) {
+        self.collection_callback_value(value, binding);
         self.promise_rejection_constructor(value, binding);
         self.rejection_callback_value(value, binding);
         self.supplied_constructor_value(value, binding);
@@ -3152,6 +3709,42 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .push(target);
     }
     pub(super) fn standard_fact(&mut self, value: ValueRef, origin: OriginId) {
+        for input in self
+            .standard
+            .collection_inputs
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.collection_input_origin(input, origin);
+        }
+        for input in self
+            .standard
+            .collection_entries
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.collection_entry_origin(input, origin);
+        }
+        for invocation in self
+            .standard
+            .collection_receivers
+            .get(&value)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.collection_receiver_origin(invocation, origin);
+        }
         for reaction in self
             .standard
             .rejection_receivers
@@ -3677,6 +4270,23 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         member: MemoryMember,
         source: ValueRef,
     ) {
+        for binding in self
+            .standard
+            .collection_formals
+            .get(&(object, member))
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            self.bind_summary_actual(
+                binding.target,
+                &binding.formal,
+                CallbackActual::Value(source),
+                TransferKind::ActualToFormal,
+            );
+        }
         if member == MemoryMember::Rejected {
             for reaction in self
                 .standard
