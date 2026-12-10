@@ -1281,7 +1281,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum MemoryMember {
     Field(u32),
     Element,
@@ -1293,6 +1293,10 @@ enum MemoryMember {
     MapKey,
     MapValue,
     SetValue,
+    /// Actual iterator collection provenance, held in the native origin lane.
+    MapIteratorKeys,
+    MapIteratorValues,
+    SetIteratorValues,
     /// Opaque retention slot; source fields/elements cannot alias this member.
     WeakTarget,
 }
@@ -1481,6 +1485,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .or_default()
             .insert(origin);
         self.field_slot_count += 1;
+        self.standard_member_origin_stored(object, member, origin);
         let mut reads: Vec<_> = self
             .field_loads
             .get(&(object, member))
@@ -1547,7 +1552,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                         | MemoryMember::Rejected
                         | MemoryMember::MapKey
                         | MemoryMember::MapValue
-                        | MemoryMember::SetValue => continue,
+                        | MemoryMember::SetValue
+                        | MemoryMember::MapIteratorKeys
+                        | MemoryMember::MapIteratorValues
+                        | MemoryMember::SetIteratorValues => continue,
                         MemoryMember::Field(_) => OriginTransferCause::Field { object, read },
                         MemoryMember::Element => OriginTransferCause::Element {
                             container: object,
@@ -1615,7 +1623,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                         | MemoryMember::Rejected
                         | MemoryMember::MapKey
                         | MemoryMember::MapValue
-                        | MemoryMember::SetValue => continue,
+                        | MemoryMember::SetValue
+                        | MemoryMember::MapIteratorKeys
+                        | MemoryMember::MapIteratorValues
+                        | MemoryMember::SetIteratorValues => continue,
                         MemoryMember::Field(_) => OriginTransferCause::Field {
                             object,
                             read: access.value,

@@ -106,6 +106,12 @@ enum ElementCopyMode {
     Field(u32),
     /// Copy elements into an explicitly derived origin, not its producer value.
     Derived(u32),
+    /// Copy one source member into a specific accepted destination origin.
+    Members {
+        source: MemoryMember,
+        target: MemoryMember,
+        object: u32,
+    },
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ElementCopy {
@@ -264,6 +270,80 @@ struct CollectionForEach {
     kind: CollectionKind,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CollectionIteratorRole {
+    MapKeys,
+    MapValues,
+    SetValues,
+}
+impl CollectionIteratorRole {
+    fn kind(self) -> CollectionKind {
+        match self {
+            Self::MapKeys | Self::MapValues => CollectionKind::Map,
+            Self::SetValues => CollectionKind::Set,
+        }
+    }
+    fn slot(self) -> MemoryMember {
+        match self {
+            Self::MapKeys => MemoryMember::MapIteratorKeys,
+            Self::MapValues => MemoryMember::MapIteratorValues,
+            Self::SetValues => MemoryMember::SetIteratorValues,
+        }
+    }
+    fn source(self) -> MemoryMember {
+        match self {
+            Self::MapKeys => MemoryMember::MapKey,
+            Self::MapValues => MemoryMember::MapValue,
+            Self::SetValues => MemoryMember::SetValue,
+        }
+    }
+    fn from_slot(member: MemoryMember) -> Option<Self> {
+        match member {
+            MemoryMember::MapIteratorKeys => Some(Self::MapKeys),
+            MemoryMember::MapIteratorValues => Some(Self::MapValues),
+            MemoryMember::SetIteratorValues => Some(Self::SetValues),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CollectionIteratorFactory {
+    target: InvocationTarget,
+    receiver: ValueRef,
+    result: ValueRef,
+    role: CollectionIteratorRole,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CollectionIteratorNext {
+    target: InvocationTarget,
+    receiver: ValueRef,
+    result: ValueRef,
+    kind: CollectionKind,
+}
+/// Consumers share the same indexed receiver arrival/admission path. Iterator
+/// state retains only an actual collection/role, never a cursor or cardinality.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CollectionUse {
+    ForEach(CollectionForEach),
+    Factory(CollectionIteratorFactory),
+    Next(CollectionIteratorNext),
+}
+impl CollectionUse {
+    fn receiver(self) -> ValueRef {
+        match self {
+            Self::ForEach(call) => call.receiver,
+            Self::Factory(call) => call.receiver,
+            Self::Next(call) => call.receiver,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum CollectionOperation {
+    Construct(CollectionKind),
+    ForEach(CollectionKind),
+    Factory(CollectionIteratorRole),
+    Next(CollectionKind),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CollectionCallback {
     invocation: CollectionForEach,
     object: OriginId,
@@ -281,10 +361,10 @@ pub(super) struct StandardState {
     collection_entries: FxHashMap<ValueRef, Vec<CollectionInput>>,
     collection_entry_subscriptions: FxHashSet<(ValueRef, CollectionInput)>,
     collection_entry_bindings: FxHashSet<(CollectionInput, OriginId)>,
-    collection_receivers: FxHashMap<ValueRef, Vec<CollectionForEach>>,
-    collection_invocations: FxHashSet<CollectionForEach>,
-    collection_objects: FxHashMap<OriginId, Vec<CollectionForEach>>,
-    collection_object_bindings: FxHashSet<(OriginId, CollectionForEach)>,
+    collection_receivers: FxHashMap<ValueRef, Vec<CollectionUse>>,
+    collection_invocations: FxHashSet<CollectionUse>,
+    collection_objects: FxHashMap<OriginId, Vec<CollectionUse>>,
+    collection_object_bindings: FxHashSet<(OriginId, CollectionUse)>,
     collection_callbacks: FxHashMap<ValueRef, Vec<CollectionCallback>>,
     collection_callback_subscriptions: FxHashSet<CollectionCallback>,
     collection_callback_bindings: FxHashSet<(CollectionCallback, CallableValue, Option<usize>)>,
@@ -1238,7 +1318,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
     }
     pub(super) fn standard_library_call(&mut self, target: InvocationTarget) -> bool {
-        static COLLECTIONS: OnceLock<[(Option<StandardCallable>, CollectionKind, bool); 4]> =
+        static COLLECTIONS: OnceLock<[(Option<StandardCallable>, CollectionOperation); 9]> =
             OnceLock::new();
         static ERROR: OnceLock<StandardCallable> = OnceLock::new();
         static AGGREGATE: OnceLock<StandardCallable> = OnceLock::new();
@@ -1247,23 +1327,49 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         };
         let collections = COLLECTIONS.get_or_init(|| {
             [
-                ("Map", CollectionKind::Map, true),
-                ("Set", CollectionKind::Set, true),
-                ("Map.prototype.forEach", CollectionKind::Map, false),
-                ("Set.prototype.forEach", CollectionKind::Set, false),
-            ]
-            .map(|(name, kind, construction)| {
+                ("Map", CollectionOperation::Construct(CollectionKind::Map)),
+                ("Set", CollectionOperation::Construct(CollectionKind::Set)),
                 (
-                    StandardCallable::from_qualified_name(name),
-                    kind,
-                    construction,
-                )
-            })
+                    "Map.prototype.forEach",
+                    CollectionOperation::ForEach(CollectionKind::Map),
+                ),
+                (
+                    "Set.prototype.forEach",
+                    CollectionOperation::ForEach(CollectionKind::Set),
+                ),
+                (
+                    "Map.prototype.keys",
+                    CollectionOperation::Factory(CollectionIteratorRole::MapKeys),
+                ),
+                (
+                    "Map.prototype.values",
+                    CollectionOperation::Factory(CollectionIteratorRole::MapValues),
+                ),
+                (
+                    "Set.prototype.values",
+                    CollectionOperation::Factory(CollectionIteratorRole::SetValues),
+                ),
+                (
+                    "%MapIteratorPrototype%.next",
+                    CollectionOperation::Next(CollectionKind::Map),
+                ),
+                (
+                    "%SetIteratorPrototype%.next",
+                    CollectionOperation::Next(CollectionKind::Set),
+                ),
+            ]
+            .map(|(name, operation)| (StandardCallable::from_qualified_name(name), operation))
         });
-        if let Some(&(_, kind, construction)) =
-            collections.iter().find(|(id, _, _)| *id == Some(api))
-        {
-            return self.standard_collection_call(target, kind, construction);
+        if let Some(&(_, operation)) = collections.iter().find(|(id, _)| *id == Some(api)) {
+            return match operation {
+                CollectionOperation::Construct(kind) => {
+                    self.standard_collection_call(target, kind, true)
+                }
+                CollectionOperation::ForEach(kind) => {
+                    self.standard_collection_call(target, kind, false)
+                }
+                _ => self.standard_collection_iterator_call(target, operation),
+            };
         }
         if api
             == *ERROR.get_or_init(|| {
@@ -1481,12 +1587,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                     if !self.step() {
                         return true;
                     }
-                    if invocation.kind == kind {
-                        self.subscribe_collection_callback(CollectionCallback {
-                            invocation,
-                            object,
-                        });
-                    }
+                    self.activate_collection_use(invocation, object);
                 }
             }
             if let Some(&input) = arguments.first() {
@@ -1516,33 +1617,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 this_arg: arguments.get(1).copied(),
                 kind,
             };
-            if self.standard.collection_invocations.contains(&invocation) {
-                return true;
-            }
-            if self.standard.collection_invocations.len() >= self.limits.max_targets {
-                self.limit();
-                return true;
-            }
-            self.standard.collection_invocations.insert(invocation);
-            self.standard
-                .collection_receivers
-                .entry(receiver)
-                .or_default()
-                .push(invocation);
-            let mut origins: Vec<_> = self
-                .facts
-                .get(&receiver)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect();
-            origins.sort_by_key(|origin| origin.0);
-            for origin in origins {
-                if !self.step() {
-                    break;
-                }
-                self.collection_receiver_origin(invocation, origin);
-            }
+            self.register_collection_use(CollectionUse::ForEach(invocation));
         }
         true
     }
@@ -1678,7 +1753,37 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             input.object,
         );
     }
-    fn collection_receiver_origin(&mut self, invocation: CollectionForEach, object: OriginId) {
+    fn register_collection_use(&mut self, invocation: CollectionUse) {
+        if self.standard.collection_invocations.contains(&invocation) {
+            return;
+        }
+        if self.standard.collection_invocations.len() >= self.limits.max_targets {
+            self.limit();
+            return;
+        }
+        self.standard.collection_invocations.insert(invocation);
+        let receiver = invocation.receiver();
+        self.standard
+            .collection_receivers
+            .entry(receiver)
+            .or_default()
+            .push(invocation);
+        let mut origins: Vec<_> = self
+            .facts
+            .get(&receiver)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        origins.sort_by_key(|origin| origin.0);
+        for origin in origins {
+            if !self.step() {
+                return;
+            }
+            self.collection_receiver_origin(invocation, origin);
+        }
+    }
+    fn collection_receiver_origin(&mut self, invocation: CollectionUse, object: OriginId) {
         let key = (object, invocation);
         if self.standard.collection_object_bindings.contains(&key) {
             return;
@@ -1693,13 +1798,210 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             .entry(object)
             .or_default()
             .push(invocation);
-        if self
+        self.activate_collection_use(invocation, object);
+    }
+    fn activate_collection_use(&mut self, invocation: CollectionUse, object: OriginId) {
+        match invocation {
+            CollectionUse::ForEach(invocation) => {
+                if self
+                    .standard
+                    .collection_origins
+                    .contains(&(object, invocation.kind))
+                {
+                    self.subscribe_collection_callback(CollectionCallback { invocation, object });
+                }
+            }
+            CollectionUse::Factory(factory) => {
+                if !self
+                    .standard
+                    .collection_origins
+                    .contains(&(object, factory.role.kind()))
+                {
+                    return;
+                }
+                let seed = OriginSeed {
+                    value: factory.result,
+                    type_id: None,
+                };
+                self.seed(seed);
+                let Some(&iterator) = self.seed_ids.get(&seed) else {
+                    return;
+                };
+                if iterator == object {
+                    self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                        factory.target.call,
+                    ));
+                    return;
+                }
+                // Store actual collection provenance in the same origin lane as
+                // other library-owned cells. No input value is made an iterator.
+                self.store_field_origin(iterator, factory.role.slot(), object);
+            }
+            CollectionUse::Next(next) => {
+                for role in [
+                    CollectionIteratorRole::MapKeys,
+                    CollectionIteratorRole::MapValues,
+                    CollectionIteratorRole::SetValues,
+                ] {
+                    if role.kind() != next.kind {
+                        continue;
+                    }
+                    let mut sources: Vec<_> = self
+                        .field_origins
+                        .get(&(object, role.slot()))
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    sources.sort_by_key(|origin| origin.0);
+                    for source in sources {
+                        if !self.step() {
+                            return;
+                        }
+                        self.collection_iterator_result(next, object, source, role);
+                    }
+                }
+            }
+        }
+    }
+    fn standard_collection_iterator_call(
+        &mut self,
+        target: InvocationTarget,
+        operation: CollectionOperation,
+    ) -> bool {
+        let Some(cfg) = self.icfg.get_cfg(target.call.caller) else {
+            return true;
+        };
+        let Some(call) = cfg.operands.calls.get(target.call.site.0 as usize) else {
+            return true;
+        };
+        if !matches!(
+            cfg.operands.language,
+            OperandLanguage::JavaScript | OperandLanguage::TypeScript
+        ) {
+            return true;
+        }
+        self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(target.call));
+        let receiver = if let Some(actuals) = self.invocation.actuals.get(&target) {
+            if actuals.constructed {
+                return true;
+            }
+            actuals.receiver
+        } else {
+            if call.kind != InvocationKind::Call {
+                return true;
+            }
+            call.receiver.map(|expression| ValueRef {
+                function: target.call.caller,
+                expression,
+            })
+        };
+        let Some(receiver) = receiver else {
+            return true;
+        };
+        let result = ValueRef {
+            function: target.call.caller,
+            expression: call.result,
+        };
+        let invocation = match operation {
+            CollectionOperation::Factory(role) => {
+                CollectionUse::Factory(CollectionIteratorFactory {
+                    target,
+                    receiver,
+                    result,
+                    role,
+                })
+            }
+            CollectionOperation::Next(kind) => CollectionUse::Next(CollectionIteratorNext {
+                target,
+                receiver,
+                result,
+                kind,
+            }),
+            _ => return true,
+        };
+        self.register_collection_use(invocation);
+        true
+    }
+    pub(super) fn standard_member_origin_stored(
+        &mut self,
+        object: OriginId,
+        member: MemoryMember,
+        source: OriginId,
+    ) {
+        let Some(role) = CollectionIteratorRole::from_slot(member) else {
+            return;
+        };
+        for invocation in self
+            .standard
+            .collection_objects
+            .get(&object)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if !self.step() {
+                return;
+            }
+            if let CollectionUse::Next(next) = invocation
+                && next.kind == role.kind()
+            {
+                self.collection_iterator_result(next, object, source, role);
+            }
+        }
+    }
+    fn collection_iterator_result(
+        &mut self,
+        next: CollectionIteratorNext,
+        iterator: OriginId,
+        source: OriginId,
+        role: CollectionIteratorRole,
+    ) {
+        if !self
             .standard
             .collection_origins
-            .contains(&(object, invocation.kind))
+            .contains(&(source, role.kind()))
         {
-            self.subscribe_collection_callback(CollectionCallback { invocation, object });
+            return;
         }
+        let seed = OriginSeed {
+            value: next.result,
+            type_id: None,
+        };
+        self.seed(seed);
+        let Some(&object) = self.seed_ids.get(&seed) else {
+            return;
+        };
+        if object == iterator || object == source {
+            self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(
+                next.target.call,
+            ));
+            return;
+        }
+        let value = if let Some(&value) = self.field_names.get("value") {
+            value
+        } else {
+            if self.field_names.len() >= self.limits.max_transfers {
+                self.limit();
+                return;
+            }
+            let value = self.field_names.len() as u32;
+            self.field_names.insert("value".into(), value);
+            value
+        };
+        // Only canonical next on a compatible actual iterator publishes payload.
+        // Generic spelling-based deferred readers receive no Yielded data here.
+        self.bind_array_element_copy(
+            source,
+            ElementCopy {
+                result: next.result,
+                call: next.target.call,
+                mode: ElementCopyMode::Members {
+                    source: role.source(),
+                    target: MemoryMember::Field(value),
+                    object: object.0,
+                },
+            },
+        );
     }
     fn subscribe_collection_callback(&mut self, binding: CollectionCallback) {
         if self
@@ -4229,6 +4531,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 object,
                 match result.mode {
                     ElementCopyMode::Field(member) => MemoryMember::Field(member),
+                    ElementCopyMode::Members { source, .. } => source,
                     _ => MemoryMember::Element,
                 },
             ))
@@ -4326,6 +4629,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         for result in results {
             let source_member = match result.mode {
                 ElementCopyMode::Field(field) => MemoryMember::Field(field),
+                ElementCopyMode::Members { source, .. } => source,
                 _ => MemoryMember::Element,
             };
             if source_member != member {
@@ -4351,6 +4655,14 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                         store: true,
                     },
                     OriginId(origin),
+                ),
+                ElementCopyMode::Members { target, object, .. } => self.bind_field(
+                    FieldAccess {
+                        member: target,
+                        value: source,
+                        store: true,
+                    },
+                    OriginId(object),
                 ),
                 ElementCopyMode::FlattenOne => self.flatten_array_value(source, result),
                 ElementCopyMode::Field(member) => {
