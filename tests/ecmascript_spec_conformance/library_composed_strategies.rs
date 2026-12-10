@@ -120,13 +120,23 @@ hook_case!(
 );
 
 // Contract: [I15](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#i15)
-// Direct source hook eligibility; engine API endpoints are covered by selector witnesses.
-dual_case!(
-    i15_js_symbol_call_converts_description,
-    i15_ts_symbol_call_converts_description,
-    "const description={toString:function convert(){return 'value';}};function run(){return Symbol(description);}",
-    &[("function run", &["function convert"])]
-);
+// I2 topology: the caller invokes Symbol, which invokes the source conversion hook.
+fn symbol_call_converts_description(ext: &str) {
+    let file = format!("case.{ext}");
+    let source = "const description={toString:function convert(){return 'value';}};function run(){return Symbol(description);}";
+    let graph = super::support::Graph::build(&[(&file, source)]);
+    let symbol = graph.standard("Symbol");
+    graph.calls(graph.declaration(&file, "function run"), &[symbol]);
+    graph.source_calls(symbol, &[graph.declaration(&file, "function convert")]);
+}
+#[test]
+fn i15_js_symbol_call_converts_description() {
+    symbol_call_converts_description("js");
+}
+#[test]
+fn i15_ts_symbol_call_converts_description() {
+    symbol_call_converts_description("ts");
+}
 
 // Contract: [I15](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#i15)
 // Direct source hook eligibility; engine API endpoints are covered by selector witnesses.
@@ -147,13 +157,26 @@ dual_case!(
 );
 
 // Contract: [I48](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#i48)
-// Direct source hook eligibility; engine API endpoints are covered by selector witnesses.
-dual_case!(
-    i48_js_dataview_offset_not_endian_coercion,
-    i48_ts_dataview_offset_not_endian_coercion,
-    "const offset={valueOf:function convertOffset(){return 0;}};const endian={valueOf:function unusedEndian(){return 1;},toString:function unusedString(){return 'value';}};const view=new DataView(new ArrayBuffer(8));function run(){return view.getInt16(offset,endian);}",
-    &[("function run", &["function convertOffset"])]
-);
+// I2 topology: getInt16 converts its offset; endian truthiness invokes no hooks.
+fn dataview_offset_not_endian_coercion(ext: &str) {
+    let file = format!("case.{ext}");
+    let source = "const offset={valueOf:function convertOffset(){return 0;}};const endian={valueOf:function unusedEndian(){return 1;},toString:function unusedString(){return 'value';}};const view=new DataView(new ArrayBuffer(8));function run(){return view.getInt16(offset,endian);}";
+    let graph = super::support::Graph::build(&[(&file, source)]);
+    let get_int16 = graph.standard("DataView.prototype.getInt16");
+    graph.calls(graph.declaration(&file, "function run"), &[get_int16]);
+    graph.source_calls(
+        get_int16,
+        &[graph.declaration(&file, "function convertOffset")],
+    );
+}
+#[test]
+fn i48_js_dataview_offset_not_endian_coercion() {
+    dataview_offset_not_endian_coercion("js");
+}
+#[test]
+fn i48_ts_dataview_offset_not_endian_coercion() {
+    dataview_offset_not_endian_coercion("ts");
+}
 
 // Contract: [I61](../../crates/rgctl-lang-javascript/SPEC_GRAPH_CONTRACT.md#i61)
 // Layer: actual source reaction/replacer value flow, no queue/settlement execution.
