@@ -2339,7 +2339,8 @@ impl<'a, 'v> Index<'a, 'v> {
         let value = self.values[returned];
         match (value.kind, value.root) {
             (Kind::Function(kind), Some(Root::Node(source)))
-                if source_function(self.nodes[source].node) == Some(kind)
+                if kind != Function::Class
+                    && source_function(self.nodes[source].node) == Some(kind)
                     && self.nodes[source].execution_owner
                         != Some(self.nodes[function].node.start_byte()) =>
             {
@@ -4911,6 +4912,34 @@ impl<'a, 'v> Index<'a, 'v> {
 }
 
 #[derive(Clone, Copy)]
+enum ReceiverStringApi {
+    ObjectTag,
+    ObjectLocale,
+    ArrayString,
+}
+fn receiver_string_api(api: StandardCallable) -> Option<ReceiverStringApi> {
+    static POLICIES: OnceLock<HashMap<StandardCallable, ReceiverStringApi>> = OnceLock::new();
+    POLICIES
+        .get_or_init(|| {
+            [
+                ("Object.prototype.toString", ReceiverStringApi::ObjectTag),
+                (
+                    "Object.prototype.toLocaleString",
+                    ReceiverStringApi::ObjectLocale,
+                ),
+                ("Array.prototype.toString", ReceiverStringApi::ArrayString),
+            ]
+            .into_iter()
+            .filter_map(|(name, policy)| {
+                StandardCallable::from_qualified_name(name).map(|api| (api, policy))
+            })
+            .collect()
+        })
+        .get(&api)
+        .copied()
+}
+
+#[derive(Clone, Copy)]
 enum NumericApi {
     ViewSet { bigint: bool },
     Notify,
@@ -5622,6 +5651,122 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         );
         if !abrupt {
             self.source_method_result(method, at, &mut targets);
+        }
+        targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
+        targets.dedup_by_key(|node| node.id());
+        targets
+    }
+    /// Property delegation of these three receiver protocols shares actual Get
+    /// and callable proof. It does not traverse array elements or coerce a
+    /// delegated method's returned value merely because the API name is stringy.
+    pub(crate) fn receiver_string_targets<'m>(
+        &self,
+        api: StandardCallable,
+        call: Node<'a>,
+        adapted_receiver: Option<Node<'a>>,
+        mut class_for: impl FnMut(
+            Node<'a>,
+        ) -> Option<(Node<'a>, Option<&'m HashMap<String, FieldMask>>)>,
+    ) -> Vec<Node<'a>> {
+        let Some(mut policy) = receiver_string_api(api) else {
+            return Vec::new();
+        };
+        if call.kind() == "new_expression" {
+            return Vec::new();
+        }
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        let Some(at) = index.node_id(call) else {
+            return Vec::new();
+        };
+        let receiver_node = adapted_receiver.or_else(|| {
+            call.child_by_field_name("function")
+                .map(crate::ecmascript_receivers::unparen)
+                .and_then(|callee| callee.child_by_field_name("object"))
+        });
+        let receiver = receiver_node
+            .map(|node| index.value(node))
+            .unwrap_or(Value {
+                kind: Kind::Undefined,
+                root: None,
+            });
+        let class = receiver_node.and_then(&mut class_for);
+        let class_id = class.and_then(|(class, _)| index.node_id(class));
+        let masks = class.and_then(|(_, masks)| masks);
+        let mut targets = Vec::new();
+        // Repeated immutable protocol states add no new source endpoints.
+        // Retain their getter/call prefix without recursing or running a loop.
+        let mut visited = 0u8;
+        loop {
+            let bit = 1u8 << policy as u8;
+            if visited & bit != 0 {
+                break;
+            }
+            visited |= bit;
+            match policy {
+                ReceiverStringApi::ObjectTag => {
+                    let Some(tag) =
+                        StandardCallable::from_qualified_name("Object.prototype.toString")
+                    else {
+                        break;
+                    };
+                    self.coercion_intrinsic_return(
+                        tag,
+                        receiver,
+                        at,
+                        class_id,
+                        masks,
+                        &mut targets,
+                    );
+                    break;
+                }
+                ReceiverStringApi::ObjectLocale | ReceiverStringApi::ArrayString => {
+                    if receiver.kind.is_nullish() {
+                        break;
+                    }
+                    let array = matches!(policy, ReceiverStringApi::ArrayString);
+                    let key = Key::Name(Cow::Borrowed(if array { "join" } else { "toString" }));
+                    let (method, abrupt) =
+                        self.source_property_get(receiver, &key, at, class_id, masks, &mut targets);
+                    if abrupt {
+                        break;
+                    }
+                    match self.callable_value(method, 0) {
+                        CallableProof::Intrinsic(target) => {
+                            let Some(next) = receiver_string_api(target) else {
+                                break;
+                            };
+                            policy = next;
+                        }
+                        CallableProof::Source { is_class: true, .. } => {
+                            // A class has [[Call]], but invoking it throws; it
+                            // must not select Array.toString's noncallable fallback.
+                            break;
+                        }
+                        CallableProof::NonCallable => {
+                            if !array {
+                                break;
+                            }
+                            // Array.toString uses IsCallable, not GetMethod:
+                            // a missing/noncallable join selects the tag fallback.
+                            policy = ReceiverStringApi::ObjectTag;
+                        }
+                        CallableProof::Unknown => {
+                            if !array {
+                                break;
+                            }
+                            // Unknown join may be noncallable; only that possible
+                            // fallback contributes a known tag getter endpoint.
+                            policy = ReceiverStringApi::ObjectTag;
+                        }
+                        CallableProof::Source { .. } => {
+                            self.source_method_result(method, at, &mut targets);
+                            break;
+                        }
+                    }
+                }
+            }
         }
         targets.sort_by_key(|node| (node.start_byte(), node.end_byte()));
         targets.dedup_by_key(|node| node.id());
@@ -6341,13 +6486,16 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
         masks: Option<&HashMap<String, FieldMask>>,
         targets: &mut Vec<Node<'a>>,
     ) -> CoercionReturn {
-        let Some(index) = self.index.as_ref() else {
+        if self.index.is_none() {
             return CoercionReturn::Unknown;
-        };
+        }
         match api.qualified_name() {
             "Object.prototype.valueOf" => CoercionReturn::Object,
             "Object.prototype.toString" => {
-                index.coercion_get(
+                if receiver.kind.is_nullish() {
+                    return CoercionReturn::Primitive(None);
+                }
+                let (_, abrupt) = self.source_property_get(
                     receiver,
                     &Key::Symbol("toStringTag"),
                     at,
@@ -6355,13 +6503,7 @@ impl<'a, 'v> SourceFacts<'a, 'v> {
                     masks,
                     targets,
                 );
-                if index.known_getter_abrupt(
-                    receiver,
-                    &Key::Symbol("toStringTag"),
-                    at,
-                    class,
-                    masks,
-                ) {
+                if abrupt {
                     CoercionReturn::Abrupt
                 } else {
                     CoercionReturn::Primitive(None)
@@ -6506,6 +6648,21 @@ impl<'a, 'v> Index<'a, 'v> {
                     )
                     && self.values[value] == Value::node(Kind::Function(kind), declaration)
                 {
+                    return true;
+                }
+                if let Some(&(Function::Class, declaration)) =
+                    self.functions.get(&binding.declaration)
+                    && matches!(
+                        self.nodes[declaration].node.kind(),
+                        "class_declaration" | "abstract_class_declaration"
+                    )
+                    && self.values[value]
+                        == Value::node(Kind::Function(Function::Class), declaration)
+                    && self.return_initializer_ready(declaration, callback, at)
+                    && !self.call_entry_abrupt(at)
+                {
+                    // Classes become ready after actual declaration evaluation,
+                    // never through the hoisted-function rule above.
                     return true;
                 }
                 let Some(initializer) = binding

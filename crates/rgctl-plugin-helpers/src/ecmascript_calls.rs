@@ -305,6 +305,16 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                                     )
                                 },
                             ))
+                            .chain(self.facts.receiver_string_targets(
+                                target,
+                                call,
+                                Some(receiver),
+                                |operand| {
+                                    self.receivers.instance_class(operand, &self.facts).map(
+                                        |class| (class, self.receivers.instance_field_masks(class)),
+                                    )
+                                },
+                            ))
                             .chain(self.facts.regexp_coercion_targets(
                                 target,
                                 call,
@@ -416,6 +426,14 @@ impl<'tree, 'visibility, 'symbols> CallSelections<'tree, 'visibility, 'symbols> 
                 .chain(
                     self.facts
                         .regexp_coercion_targets(api, call, None, 0, |operand| {
+                            self.receivers
+                                .instance_class(operand, &self.facts)
+                                .map(|class| (class, self.receivers.instance_field_masks(class)))
+                        }),
+                )
+                .chain(
+                    self.facts
+                        .receiver_string_targets(api, call, None, |operand| {
                             self.receivers
                                 .instance_class(operand, &self.facts)
                                 .map(|class| (class, self.receivers.instance_field_masks(class)))

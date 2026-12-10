@@ -5,7 +5,7 @@ use rgctl_plugin_api::{
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 44,
+    version: 45,
     ..LanguageSemantics::new(
         "javascript",
         CallNamespace::Values,
